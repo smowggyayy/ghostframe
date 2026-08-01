@@ -1338,21 +1338,6 @@ impl eframe::App for AppState {
                                                 .color(theme::TEXT_MUTED)
                                                 .small(),
                                         );
-                                    } else {
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Removed {} field(s):",
-                                                entry.removed_fields.len()
-                                            ))
-                                            .color(theme::TEXT_MUTED)
-                                            .small(),
-                                        );
-                                        ui.label(
-                                            RichText::new(entry.removed_fields.join(", "))
-                                                .color(theme::TEXT_MUTED)
-                                                .small(),
-                                        );
                                     }
                                 }
                             });
@@ -1427,6 +1412,31 @@ impl eframe::App for AppState {
                         }
                     });
                 });
+
+                if entry.cleaned_to.is_some() && !entry.removed_fields.is_empty() {
+                    ui.add_space(12.0);
+                    egui::Frame::default()
+                        .fill(theme::SUCCESS.gamma_multiply(0.16))
+                        .stroke(Stroke::new(1.0_f32, theme::SUCCESS))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(14.0, 12.0))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "✔ Removed {} field(s)",
+                                        entry.removed_fields.len()
+                                    ))
+                                    .color(theme::TEXT)
+                                    .strong(),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(entry.removed_fields.join(", ")).color(theme::TEXT_MUTED),
+                                );
+                            });
+                        });
+                }
             });
     }
 }
