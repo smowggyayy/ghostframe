@@ -1185,7 +1185,24 @@ impl eframe::App for AppState {
                     .stroke(Stroke::new(1.0_f32, theme::STROKE)),
             )
             .show(ctx, |ui| {
-                ui.label(RichText::new(&self.status).color(theme::TEXT_MUTED));
+                ui.horizontal(|ui| {
+                    // Reserve the version's space from the right edge first, then let
+                    // the status message truncate into whatever's left — otherwise a
+                    // long status (e.g. a long save path) would push the version off
+                    // the edge instead of the other way around.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .color(theme::TEXT_MUTED)
+                                .small(),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(&self.status).color(theme::TEXT_MUTED))
+                                .truncate(),
+                        )
+                        .on_hover_text(&self.status);
+                    });
+                });
             });
 
         egui::SidePanel::left("list")
