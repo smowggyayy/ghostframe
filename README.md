@@ -25,7 +25,8 @@ Every photo you take carries invisible baggage: camera model, timestamps, and of
 - Drop in a whole folder of photos, not just one at a time
 - Shows exactly what got removed from each photo, so you know it actually worked
 - Clean up one photo, or a whole batch at once
-- Everything happens locally on your machine — nothing is uploaded anywhere
+- Optional update check — off by default, and Ghostframe never talks to the network at all unless you turn it on
+- Everything happens locally on your machine — your photos are never uploaded anywhere
 
 ## How to use
 

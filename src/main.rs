@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-#[cfg(target_os = "macos")]
 use std::thread;
 
 use eframe::egui;
@@ -605,22 +604,207 @@ enum PendingDialog {
     RemoveAll(mpsc::Receiver<Option<PathBuf>>),
 }
 
+/// A tiny on-disk preference file so "check for updates" stays opted in (or out)
+/// across launches without needing a full settings/persistence framework. Nothing
+/// in here is sensitive — just a single boolean.
+mod update_check {
+    use super::*;
+    use std::time::Duration;
+
+    #[derive(serde::Serialize, serde::Deserialize, Default)]
+    pub struct Config {
+        pub check_for_updates: bool,
+    }
+
+    fn config_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("Ghostframe").join("config.json"))
+    }
+
+    pub fn load_config() -> Config {
+        config_path()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_config(config: &Config) {
+        let Some(path) = config_path() else { return };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(config) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    pub(crate) struct GithubRelease {
+        pub(crate) tag_name: String,
+        pub(crate) assets: Vec<GithubAsset>,
+    }
+
+    #[derive(serde::Deserialize)]
+    pub(crate) struct GithubAsset {
+        pub(crate) name: String,
+        pub(crate) browser_download_url: String,
+    }
+
+    pub struct UpdateInfo {
+        pub version: String,
+        pub download_url: String,
+        pub asset_name: String,
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) const ASSET_NAME: &str = "Ghostframe-macos.zip";
+    #[cfg(target_os = "windows")]
+    pub(crate) const ASSET_NAME: &str = "Ghostframe-windows.zip";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub(crate) const ASSET_NAME: &str = "ghostframe-linux-x86_64.tar.gz";
+
+    const USER_AGENT: &str = "ghostframe-update-check";
+    const RELEASES_URL: &str =
+        "https://api.github.com/repos/smowggyayy/ghostframe/releases/latest";
+
+    /// Only ever called when the user has opted in via the "Check for updates"
+    /// checkbox — nothing here runs on a fresh install or with it left unchecked.
+    pub fn spawn_check() -> mpsc::Receiver<Option<UpdateInfo>> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(check());
+        });
+        rx
+    }
+
+    fn agent(timeout: Duration) -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .build()
+            .into()
+    }
+
+    /// Pure decision logic, kept separate from the network call so it's testable
+    /// without hitting GitHub: given a release and the version we're currently
+    /// running, decide whether it's actually newer and find the right asset.
+    pub(crate) fn decide_update(
+        release: &GithubRelease,
+        current_version: &str,
+        asset_name: &str,
+    ) -> Option<UpdateInfo> {
+        let latest = semver::Version::parse(release.tag_name.trim_start_matches('v')).ok()?;
+        let current = semver::Version::parse(current_version).ok()?;
+        if latest <= current {
+            return None;
+        }
+
+        let asset = release.assets.iter().find(|a| a.name == asset_name)?;
+        Some(UpdateInfo {
+            version: release.tag_name.clone(),
+            download_url: asset.browser_download_url.clone(),
+            asset_name: asset.name.clone(),
+        })
+    }
+
+    fn check() -> Option<UpdateInfo> {
+        let release: GithubRelease = agent(Duration::from_secs(10))
+            .get(RELEASES_URL)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/vnd.github+json")
+            .call()
+            .ok()?
+            .body_mut()
+            .read_json()
+            .ok()?;
+
+        decide_update(&release, env!("CARGO_PKG_VERSION"), ASSET_NAME)
+    }
+
+    /// Downloads the release asset to the user's Downloads folder — this is a
+    /// separate, explicit click from the "Check for updates" opt-in, since
+    /// finding out a version exists and actually pulling a multi-MB binary down
+    /// are different levels of consent.
+    pub fn spawn_download(url: String, asset_name: String) -> mpsc::Receiver<Result<PathBuf, String>> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(download(&url, &asset_name));
+        });
+        rx
+    }
+
+    fn download(url: &str, asset_name: &str) -> Result<PathBuf, String> {
+        let mut response = agent(Duration::from_secs(120))
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .call()
+            .map_err(|e| e.to_string())?;
+
+        let dest_dir = dirs::download_dir().ok_or("Could not find your Downloads folder")?;
+        fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+        let dest_path = dest_dir.join(asset_name);
+
+        let mut file = fs::File::create(&dest_path).map_err(|e| e.to_string())?;
+        std::io::copy(&mut response.body_mut().as_reader(), &mut file).map_err(|e| e.to_string())?;
+
+        Ok(dest_path)
+    }
+
+    /// Reveals the downloaded file in the OS file manager so the user can finish
+    /// installing it the normal way (unzip, drag to Applications, etc.).
+    pub fn reveal_in_file_manager(path: &Path) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut arg = std::ffi::OsString::from("/select,");
+            arg.push(path.as_os_str());
+            let _ = std::process::Command::new("explorer").arg(arg).spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Some(parent) = path.parent() {
+                let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+            }
+        }
+    }
+}
+
 struct AppState {
     images: Vec<ImageEntry>,
     selected: Option<usize>,
     status: String,
     pending_dialog: Option<PendingDialog>,
     removal_mode: RemovalMode,
+    check_for_updates: bool,
+    update_check: Option<mpsc::Receiver<Option<update_check::UpdateInfo>>>,
+    available_update: Option<update_check::UpdateInfo>,
+    update_dismissed: bool,
+    update_download: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    update_download_status: Option<String>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
+        let config = update_check::load_config();
+        let update_check = if config.check_for_updates {
+            Some(update_check::spawn_check())
+        } else {
+            None
+        };
+
         Self {
             images: Vec::new(),
             selected: None,
             status: "Open or drop one or more images to inspect their metadata.".to_string(),
             pending_dialog: None,
             removal_mode: RemovalMode::All,
+            check_for_updates: config.check_for_updates,
+            update_check,
+            available_update: None,
+            update_dismissed: false,
+            update_download: None,
+            update_download_status: None,
         }
     }
 }
@@ -769,11 +953,66 @@ impl AppState {
             ctx.request_repaint();
         }
     }
+
+    /// Sets "check for updates" on or off and persists it. Turning it on kicks off
+    /// an immediate check; turning it off drops any update info already shown, so
+    /// the checkbox state always matches what's actually happened.
+    fn set_check_for_updates(&mut self, enabled: bool) {
+        self.check_for_updates = enabled;
+        update_check::save_config(&update_check::Config {
+            check_for_updates: enabled,
+        });
+        if enabled {
+            self.update_check = Some(update_check::spawn_check());
+        } else {
+            self.update_check = None;
+            self.available_update = None;
+            self.update_dismissed = false;
+        }
+    }
+
+    fn poll_update_check(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.update_check {
+            match rx.try_recv() {
+                Ok(info) => {
+                    self.available_update = info;
+                    self.update_check = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_check = None;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.update_download {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    update_check::reveal_in_file_manager(&path);
+                    self.update_download_status = Some(format!("Downloaded to {}", path.display()));
+                    self.update_download = None;
+                }
+                Ok(Err(e)) => {
+                    self.update_download_status = Some(format!("Download failed: {e}"));
+                    self.update_download = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_download = None;
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for AppState {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_pending_dialog(ctx);
+        self.poll_update_check(ctx);
 
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -878,8 +1117,61 @@ impl eframe::App for AppState {
                     {
                         self.removal_mode = RemovalMode::PrivacyOnly;
                     }
+
+                    ui.add_space(16.0);
+                    let mut check_for_updates = self.check_for_updates;
+                    if ui
+                        .checkbox(&mut check_for_updates, "Check for updates")
+                        .on_hover_text(
+                            "When checked, Ghostframe asks GitHub on startup whether a newer version \
+                             exists. Left unchecked (the default), it never makes any network request.",
+                        )
+                        .changed()
+                    {
+                        self.set_check_for_updates(check_for_updates);
+                    }
                 });
             });
+
+        if let Some(info) = &self.available_update {
+            if !self.update_dismissed {
+                let version = info.version.clone();
+                let download_url = info.download_url.clone();
+                let asset_name = info.asset_name.clone();
+                let downloading = self.update_download.is_some();
+
+                egui::TopBottomPanel::top("update_banner")
+                    .frame(
+                        egui::Frame::default()
+                            .fill(theme::ACCENT.gamma_multiply(0.22))
+                            .inner_margin(Margin::symmetric(16.0, 10.0))
+                            .stroke(Stroke::new(1.0_f32, theme::ACCENT)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("🎉 Ghostframe {version} is available."))
+                                    .color(theme::TEXT)
+                                    .strong(),
+                            );
+                            if let Some(status) = &self.update_download_status {
+                                ui.label(RichText::new(status).color(theme::TEXT_MUTED).small());
+                            }
+                            if colored_button(ui, "Download Update", theme::ACCENT, !downloading)
+                                .clicked()
+                            {
+                                self.update_download_status =
+                                    Some("Downloading…".to_string());
+                                self.update_download =
+                                    Some(update_check::spawn_download(download_url, asset_name));
+                            }
+                            if ui.small_button("✕").clicked() {
+                                self.update_dismissed = true;
+                            }
+                        });
+                    });
+            }
+        }
 
         egui::TopBottomPanel::bottom("status")
             .frame(
@@ -1371,5 +1663,64 @@ mod tests {
 
         assert!(!truncated);
         assert_eq!(expanded, vec![img_path]);
+    }
+
+    fn fake_release(tag: &str, asset_names: &[&str]) -> update_check::GithubRelease {
+        update_check::GithubRelease {
+            tag_name: tag.to_string(),
+            assets: asset_names
+                .iter()
+                .map(|name| update_check::GithubAsset {
+                    name: name.to_string(),
+                    browser_download_url: format!("https://example.com/{name}"),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn decide_update_finds_newer_version_and_matching_asset() {
+        let release = fake_release(
+            "v99.0.0",
+            &["Ghostframe-macos.zip", "Ghostframe-windows.zip", "ghostframe-linux-x86_64.tar.gz"],
+        );
+        let info = update_check::decide_update(&release, "0.1.2", update_check::ASSET_NAME)
+            .expect("a strictly newer version with a matching asset should be reported");
+        assert_eq!(info.version, "v99.0.0");
+        assert_eq!(info.asset_name, update_check::ASSET_NAME);
+    }
+
+    #[test]
+    fn decide_update_ignores_same_or_older_version() {
+        let release = fake_release("v0.1.2", &[update_check::ASSET_NAME]);
+        assert!(
+            update_check::decide_update(&release, "0.1.2", update_check::ASSET_NAME).is_none(),
+            "the currently running version should never be reported as an update"
+        );
+
+        let older = fake_release("v0.1.0", &[update_check::ASSET_NAME]);
+        assert!(
+            update_check::decide_update(&older, "0.1.2", update_check::ASSET_NAME).is_none(),
+            "an older release tag must never be reported as an update"
+        );
+    }
+
+    #[test]
+    fn decide_update_requires_a_matching_asset() {
+        let release = fake_release("v99.0.0", &["some-other-platform.zip"]);
+        assert!(
+            update_check::decide_update(&release, "0.1.2", update_check::ASSET_NAME).is_none(),
+            "a release with no asset for this platform should not be reported as installable"
+        );
+    }
+
+    #[test]
+    fn update_config_round_trips_through_json() {
+        let config = update_check::Config {
+            check_for_updates: true,
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let parsed: update_check::Config = serde_json::from_str(&json).unwrap();
+        assert!(parsed.check_for_updates);
     }
 }
