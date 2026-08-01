@@ -1,0 +1,23 @@
+[package]
+name = "ghostframe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.29"
+egui = "0.29"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "tiff", "webp"] }
+kamadak-exif = "0.5"
+img-parts = "0.3"
+little_exif = "0.6.23"
+pollster = "1.0.1"
+tempfile = "3.27.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSImage", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3.2", features = ["NSData"] }
+
+[profile.release]
+opt-level = 2

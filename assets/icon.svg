@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7C93F7"/>
+      <stop offset="55%" stop-color="#5468E0"/>
+      <stop offset="100%" stop-color="#3B3FA8"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="38%" r="55%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ghost" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DDE2F7"/>
+    </linearGradient>
+    <filter id="softShadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#1B1F52" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <!-- macOS icons sit inset ~10% from the canvas edge (Apple's Big Sur+ grid),
+       otherwise they read as oversized next to other apps in the Dock. -->
+  <g transform="translate(100,100) scale(0.8046875)">
+    <!-- app-icon background (squircle) -->
+    <rect x="0" y="0" width="1024" height="1024" rx="228" ry="228" fill="url(#bg)"/>
+    <rect x="0" y="0" width="1024" height="1024" rx="228" ry="228" fill="url(#glow)"/>
+
+    <!-- ghost -->
+    <g filter="url(#softShadow)">
+      <path fill="url(#ghost)" d="
+        M 282 560
+        L 282 700
+        Q 339.5 828 397 700
+        Q 454.5 828 512 700
+        Q 569.5 828 627 700
+        Q 684.5 828 742 700
+        L 742 560
+        C 742 400 672 270 512 270
+        C 352 270 282 400 282 560
+        Z
+      "/>
+    </g>
+
+    <!-- eyes -->
+    <circle cx="418" cy="452" r="36" fill="#262A57"/>
+    <circle cx="606" cy="452" r="36" fill="#262A57"/>
+    <circle cx="430" cy="440" r="10" fill="#FFFFFF" opacity="0.85"/>
+    <circle cx="618" cy="440" r="10" fill="#FFFFFF" opacity="0.85"/>
+
+    <!-- subtle cheeks -->
+    <ellipse cx="366" cy="520" rx="26" ry="14" fill="#C9A9E8" opacity="0.35"/>
+    <ellipse cx="658" cy="520" rx="26" ry="14" fill="#C9A9E8" opacity="0.35"/>
+  </g>
+</svg>

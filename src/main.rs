@@ -1,0 +1,1006 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+
+use eframe::egui;
+use egui::{Color32, Margin, RichText, Rounding, Stroke};
+use exif::{Context as ExifContext, In, Tag};
+
+mod theme {
+    use super::Color32;
+
+    pub const BG: Color32 = Color32::from_rgb(22, 23, 30);
+    pub const PANEL: Color32 = Color32::from_rgb(29, 31, 40);
+    pub const PANEL_ALT: Color32 = Color32::from_rgb(37, 39, 51);
+    pub const STROKE: Color32 = Color32::from_rgb(50, 53, 68);
+
+    pub const ACCENT: Color32 = Color32::from_rgb(99, 132, 245);
+    pub const DANGER: Color32 = Color32::from_rgb(226, 76, 86);
+    pub const WARNING: Color32 = Color32::from_rgb(235, 158, 52);
+    pub const SUCCESS: Color32 = Color32::from_rgb(70, 197, 132);
+
+    pub const TEXT: Color32 = Color32::from_rgb(232, 233, 238);
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 151, 166);
+}
+
+fn configure_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.override_text_color = Some(theme::TEXT);
+    visuals.window_fill = theme::BG;
+    visuals.panel_fill = theme::BG;
+    visuals.faint_bg_color = theme::PANEL_ALT;
+    visuals.extreme_bg_color = theme::PANEL_ALT;
+    visuals.code_bg_color = theme::PANEL_ALT;
+
+    visuals.widgets.noninteractive.bg_fill = theme::PANEL;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, theme::STROKE);
+    visuals.widgets.noninteractive.rounding = Rounding::same(8.0);
+
+    visuals.widgets.inactive.bg_fill = theme::PANEL_ALT;
+    visuals.widgets.inactive.rounding = Rounding::same(8.0);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, theme::TEXT);
+
+    visuals.widgets.hovered.bg_fill = theme::PANEL_ALT.gamma_multiply(1.35);
+    visuals.widgets.hovered.rounding = Rounding::same(8.0);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, theme::ACCENT);
+
+    visuals.widgets.active.rounding = Rounding::same(8.0);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, theme::ACCENT);
+
+    visuals.selection.bg_fill = theme::ACCENT.gamma_multiply(0.45);
+    visuals.selection.stroke = Stroke::new(1.0_f32, theme::ACCENT);
+
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(14.0, 8.0);
+    style.spacing.window_margin = Margin::same(12.0);
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, egui::FontId::new(19.0, egui::FontFamily::Proportional));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::new(14.0, egui::FontFamily::Proportional));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::new(14.0, egui::FontFamily::Proportional));
+    ctx.set_style(style);
+}
+
+/// A push-button filled with a solid accent color, for the primary toolbar actions.
+/// Lightens slightly on hover via a translucent overlay painted after the button.
+fn colored_button(ui: &mut egui::Ui, text: &str, fill: Color32, enabled: bool) -> egui::Response {
+    let widget = egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
+        .fill(fill)
+        .rounding(Rounding::same(8.0))
+        .stroke(Stroke::NONE)
+        .min_size(egui::vec2(0.0, 32.0));
+    let response = ui.add_enabled(enabled, widget);
+    if enabled && response.hovered() {
+        ui.painter()
+            .rect_filled(response.rect, Rounding::same(8.0), Color32::from_white_alpha(28));
+    }
+    response
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PrivacyLevel {
+    None,
+    Medium,
+    High,
+}
+
+struct ExifField {
+    tag: String,
+    value: String,
+    privacy: PrivacyLevel,
+}
+
+struct ImageEntry {
+    path: PathBuf,
+    texture: Option<egui::TextureHandle>,
+    image_size: (u32, u32),
+    file_size: u64,
+    fields: Vec<ExifField>,
+    has_metadata: bool,
+    high_risk_count: usize,
+    medium_risk_count: usize,
+    has_gps: bool,
+    cleaned_to: Option<PathBuf>,
+    load_error: Option<String>,
+}
+
+impl ImageEntry {
+    fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+}
+
+fn privacy_level_for(tag: Tag) -> PrivacyLevel {
+    if tag.context() == ExifContext::Gps {
+        return PrivacyLevel::High;
+    }
+    match tag {
+        Tag::BodySerialNumber
+        | Tag::LensSerialNumber
+        | Tag::CameraOwnerName
+        | Tag::ImageUniqueID
+        | Tag::Artist => PrivacyLevel::High,
+        Tag::Make
+        | Tag::Model
+        | Tag::LensMake
+        | Tag::LensModel
+        | Tag::Software
+        | Tag::DateTimeOriginal
+        | Tag::DateTimeDigitized
+        | Tag::UserComment => PrivacyLevel::Medium,
+        _ => PrivacyLevel::None,
+    }
+}
+
+fn load_entry(ctx: &egui::Context, path: PathBuf) -> ImageEntry {
+    let mut entry = ImageEntry {
+        path: path.clone(),
+        texture: None,
+        image_size: (0, 0),
+        file_size: fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+        fields: Vec::new(),
+        has_metadata: false,
+        high_risk_count: 0,
+        medium_risk_count: 0,
+        has_gps: false,
+        cleaned_to: None,
+        load_error: None,
+    };
+
+    match decode_for_preview(&path) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let (w, h) = (rgba.width(), rgba.height());
+            entry.image_size = (w, h);
+
+            let max_dim = 512u32;
+            let preview = if w > max_dim || h > max_dim {
+                image::imageops::thumbnail(&rgba, max_dim, max_dim)
+            } else {
+                rgba
+            };
+            let (pw, ph) = (preview.width(), preview.height());
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                [pw as usize, ph as usize],
+                preview.as_raw(),
+            );
+            entry.texture = Some(ctx.load_texture(
+                path.display().to_string(),
+                color_image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        Err(e) => {
+            entry.load_error = Some(e);
+        }
+    }
+
+    if let Ok(file) = fs::File::open(&path) {
+        let mut bufreader = std::io::BufReader::new(&file);
+        if let Ok(exif_data) = exif::Reader::new().read_from_container(&mut bufreader) {
+            for f in exif_data.fields() {
+                let privacy = privacy_level_for(f.tag);
+                let scope = if f.ifd_num == In::THUMBNAIL {
+                    "thumbnail"
+                } else {
+                    "primary"
+                };
+                entry.fields.push(ExifField {
+                    tag: format!("{} ({scope})", f.tag),
+                    value: f.display_value().with_unit(&exif_data).to_string(),
+                    privacy,
+                });
+                match privacy {
+                    PrivacyLevel::High => entry.high_risk_count += 1,
+                    PrivacyLevel::Medium => entry.medium_risk_count += 1,
+                    PrivacyLevel::None => {}
+                }
+                if f.tag.context() == ExifContext::Gps {
+                    entry.has_gps = true;
+                }
+            }
+            entry
+                .fields
+                .sort_by(|a, b| b.privacy.cmp(&a.privacy).then(a.tag.cmp(&b.tag)));
+            entry.has_metadata = !entry.fields.is_empty();
+        }
+    }
+
+    entry
+}
+
+fn is_heic_like(ext: &str) -> bool {
+    matches!(ext, "heic" | "heif" | "hif" | "avif")
+}
+
+/// The `image` crate can't decode HEIC/HEIF/AVIF, so for those we shell out
+/// to macOS's built-in `sips` to get a PNG we *can* decode. This only works
+/// on macOS; other platforms will still see EXIF data, just no preview.
+fn decode_heic_via_sips(path: &Path) -> Result<image::DynamicImage, String> {
+    // `NamedTempFile` creates the file atomically (O_EXCL) with a securely random
+    // name, so `sips` always writes into a file we already own rather than a
+    // path an attacker could pre-guess and symlink elsewhere.
+    let tmp_file = tempfile::Builder::new()
+        .prefix("ghostframe_preview_")
+        .suffix(".png")
+        .tempfile()
+        .map_err(|e| format!("Could not create a temp file for HEIC preview: {e}"))?;
+    let tmp_path = tmp_file.path();
+
+    let path_str = path.to_str().ok_or("HEIC path is not valid UTF-8")?;
+    let tmp_str = tmp_path.to_str().ok_or("temp path is not valid UTF-8")?;
+
+    let output = std::process::Command::new("sips")
+        .args(["-s", "format", "png", path_str, "--out", tmp_str])
+        .output()
+        .map_err(|e| format!("HEIC preview needs macOS's `sips` tool, which failed to run: {e}"))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "Could not convert HEIC for preview: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    // `tmp_file` is dropped (and the file deleted) when this function returns.
+    image::open(tmp_path).map_err(|e| e.to_string())
+}
+
+fn decode_for_preview(path: &Path) -> Result<image::DynamicImage, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if is_heic_like(&ext) {
+        decode_heic_via_sips(path)
+    } else {
+        image::open(path).map_err(|e| format!("Could not decode image: {e}"))
+    }
+}
+
+fn strip_file_metadata(source: &Path, dest: &Path) -> Result<(), String> {
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if is_heic_like(&ext) || ext == "tiff" || ext == "tif" {
+        fs::copy(source, dest).map_err(|e| e.to_string())?;
+        little_exif::metadata::Metadata::file_clear_metadata(dest).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    let bytes = fs::read(source).map_err(|e| e.to_string())?;
+
+    match ext.as_str() {
+        "jpg" | "jpeg" => {
+            use img_parts::jpeg::Jpeg;
+            use img_parts::{Bytes, ImageEXIF, ImageICC};
+            let mut jpeg = Jpeg::from_bytes(Bytes::from(bytes)).map_err(|e| e.to_string())?;
+            jpeg.set_exif(None);
+            jpeg.set_icc_profile(None);
+            let out = fs::File::create(dest).map_err(|e| e.to_string())?;
+            jpeg.encoder().write_to(out).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        "png" => {
+            use img_parts::png::Png;
+            use img_parts::{Bytes, ImageEXIF, ImageICC};
+            let mut png = Png::from_bytes(Bytes::from(bytes)).map_err(|e| e.to_string())?;
+            png.set_exif(None);
+            png.set_icc_profile(None);
+            let out = fs::File::create(dest).map_err(|e| e.to_string())?;
+            png.encoder().write_to(out).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        "webp" => {
+            use img_parts::webp::WebP;
+            use img_parts::{Bytes, ImageEXIF};
+            let mut webp = WebP::from_bytes(Bytes::from(bytes)).map_err(|e| e.to_string())?;
+            webp.set_exif(None);
+            let out = fs::File::create(dest).map_err(|e| e.to_string())?;
+            webp.encoder().write_to(out).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        other => Err(format!(
+            "Metadata removal isn't supported for .{other} files (JPEG, PNG, WebP, TIFF and HEIC/HEIF/AVIF are supported)."
+        )),
+    }
+}
+
+fn default_clean_path(source: &Path) -> PathBuf {
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
+    let mut name = format!("{stem}_clean.{ext}");
+    let mut candidate = source.with_file_name(&name);
+    let mut n = 2;
+    while candidate.exists() {
+        name = format!("{stem}_clean_{n}.{ext}");
+        candidate = source.with_file_name(&name);
+        n += 1;
+    }
+    candidate
+}
+
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "tif", "heic", "heif", "avif",
+];
+
+/// macOS's blocking `NSOpenPanel` (`rfd::FileDialog`, via `runModal`) nests a nested
+/// AppKit run loop inside winit's event handling. Certain interactions inside that
+/// panel (e.g. deleting a file, which fires extra AppKit notifications) can trigger
+/// another event dispatch while winit's reentrancy guard is still held, which aborts
+/// the whole process ("tried to handle event while another event is currently being
+/// handled"). `rfd::AsyncFileDialog` instead uses a non-blocking sheet
+/// (`beginSheetModalForWindow:completionHandler:`), so we drive it to completion on a
+/// background thread and hand the result back through a channel polled each frame.
+fn spawn_pick_files() -> mpsc::Receiver<Option<Vec<PathBuf>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let result = pollster::block_on(
+            rfd::AsyncFileDialog::new()
+                .add_filter("Images", IMAGE_EXTENSIONS)
+                .pick_files(),
+        );
+        let paths = result.map(|handles| handles.into_iter().map(|h| h.path().to_path_buf()).collect());
+        let _ = tx.send(paths);
+    });
+    rx
+}
+
+fn spawn_save_file(dir: PathBuf, file_name: String) -> mpsc::Receiver<Option<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let result = pollster::block_on(
+            rfd::AsyncFileDialog::new()
+                .set_directory(&dir)
+                .set_file_name(&file_name)
+                .save_file(),
+        );
+        let _ = tx.send(result.map(|h| h.path().to_path_buf()));
+    });
+    rx
+}
+
+fn spawn_pick_folder(title: &'static str) -> mpsc::Receiver<Option<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let result = pollster::block_on(rfd::AsyncFileDialog::new().set_title(title).pick_folder());
+        let _ = tx.send(result.map(|h| h.path().to_path_buf()));
+    });
+    rx
+}
+
+enum PendingDialog {
+    AddImages(mpsc::Receiver<Option<Vec<PathBuf>>>),
+    RemoveSelected {
+        idx: usize,
+        source: PathBuf,
+        rx: mpsc::Receiver<Option<PathBuf>>,
+    },
+    RemoveAll(mpsc::Receiver<Option<PathBuf>>),
+}
+
+struct AppState {
+    images: Vec<ImageEntry>,
+    selected: Option<usize>,
+    status: String,
+    pending_dialog: Option<PendingDialog>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            images: Vec::new(),
+            selected: None,
+            status: "Open or drop one or more images to inspect their metadata.".to_string(),
+            pending_dialog: None,
+        }
+    }
+}
+
+impl AppState {
+    fn add_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut added = 0;
+        for path in paths {
+            self.images.push(load_entry(ctx, path));
+            added += 1;
+        }
+        self.selected = Some(self.images.len() - 1);
+        self.status = format!(
+            "Loaded {added} image(s). {} total.",
+            self.images.len()
+        );
+    }
+
+    fn strip_all_to_dir(&mut self, out_dir: PathBuf) {
+        let mut ok = 0;
+        let mut failed = 0;
+        for entry in &mut self.images {
+            let mut dest = out_dir.join(entry.file_name());
+            // Avoid clobbering an existing file in the destination folder.
+            let mut n = 2;
+            let stem = entry
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("image")
+                .to_string();
+            let ext = entry
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("jpg")
+                .to_string();
+            while dest.exists() {
+                dest = out_dir.join(format!("{stem}_{n}.{ext}"));
+                n += 1;
+            }
+
+            match strip_file_metadata(&entry.path, &dest) {
+                Ok(()) => {
+                    entry.cleaned_to = Some(dest);
+                    ok += 1;
+                }
+                Err(_) => failed += 1,
+            }
+        }
+
+        self.status = if failed == 0 {
+            format!("Removed metadata from {ok} image(s), saved to {}", out_dir.display())
+        } else {
+            format!(
+                "Removed metadata from {ok} image(s); {failed} failed (unsupported format?) — saved to {}",
+                out_dir.display()
+            )
+        };
+    }
+
+    /// Polls any in-flight file dialog. Dialogs run on a background thread (see
+    /// `spawn_pick_files` etc.), so this just checks whether the result has arrived yet.
+    fn poll_pending_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_dialog.take() else {
+            return;
+        };
+
+        match pending {
+            PendingDialog::AddImages(rx) => match rx.try_recv() {
+                Ok(Some(paths)) => self.add_paths(ctx, paths),
+                Ok(None) => self.status = "No images selected.".to_string(),
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.pending_dialog = Some(PendingDialog::AddImages(rx));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status = "File dialog closed unexpectedly.".to_string();
+                }
+            },
+            PendingDialog::RemoveSelected { idx, source, rx } => match rx.try_recv() {
+                Ok(Some(dest)) => match strip_file_metadata(&source, &dest) {
+                    Ok(()) => {
+                        self.status = format!("Saved metadata-free copy to {}", dest.display());
+                        if let Some(entry) = self.images.get_mut(idx) {
+                            entry.cleaned_to = Some(dest);
+                        }
+                    }
+                    Err(e) => self.status = format!("Failed to remove metadata: {e}"),
+                },
+                Ok(None) => self.status = "Cancelled.".to_string(),
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.pending_dialog = Some(PendingDialog::RemoveSelected { idx, source, rx });
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status = "File dialog closed unexpectedly.".to_string();
+                }
+            },
+            PendingDialog::RemoveAll(rx) => match rx.try_recv() {
+                Ok(Some(out_dir)) => self.strip_all_to_dir(out_dir),
+                Ok(None) => self.status = "Cancelled.".to_string(),
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.pending_dialog = Some(PendingDialog::RemoveAll(rx));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status = "File dialog closed unexpectedly.".to_string();
+                }
+            },
+        }
+
+        // Keep polling promptly every frame while a dialog is still in flight.
+        if self.pending_dialog.is_some() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+impl eframe::App for AppState {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_pending_dialog(ctx);
+
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.add_paths(ctx, dropped);
+        }
+
+        egui::TopBottomPanel::top("toolbar")
+            .frame(
+                egui::Frame::default()
+                    .fill(theme::PANEL)
+                    .inner_margin(Margin::symmetric(16.0, 12.0))
+                    .stroke(Stroke::new(1.0_f32, theme::STROKE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("👻 Ghostframe").size(19.0).strong().color(theme::TEXT));
+                    ui.add_space(16.0);
+
+                    let dialog_busy = self.pending_dialog.is_some();
+
+                    if colored_button(ui, "📂  Add Images…", theme::ACCENT, !dialog_busy).clicked() {
+                        self.pending_dialog = Some(PendingDialog::AddImages(spawn_pick_files()));
+                        self.status = "Waiting for file dialog…".to_string();
+                    }
+
+                    let has_selection = self.selected.is_some();
+                    if colored_button(
+                        ui,
+                        "🗑  Remove Metadata (Selected)…",
+                        theme::WARNING,
+                        has_selection && !dialog_busy,
+                    )
+                    .clicked()
+                    {
+                        if let Some(idx) = self.selected {
+                            let source = self.images[idx].path.clone();
+                            let dir = source
+                                .parent()
+                                .unwrap_or(Path::new("."))
+                                .to_path_buf();
+                            let file_name = default_clean_path(&source)
+                                .file_name()
+                                .unwrap()
+                                .to_string_lossy()
+                                .to_string();
+                            let rx = spawn_save_file(dir, file_name);
+                            self.pending_dialog = Some(PendingDialog::RemoveSelected { idx, source, rx });
+                            self.status = "Waiting for file dialog…".to_string();
+                        }
+                    }
+
+                    let has_images = !self.images.is_empty();
+                    if colored_button(
+                        ui,
+                        &format!("🗑  Remove Metadata (All {})…", self.images.len()),
+                        theme::DANGER,
+                        has_images && !dialog_busy,
+                    )
+                    .clicked()
+                    {
+                        let rx = spawn_pick_folder("Choose a folder to save metadata-free copies");
+                        self.pending_dialog = Some(PendingDialog::RemoveAll(rx));
+                        self.status = "Waiting for file dialog…".to_string();
+                    }
+
+                    if ui
+                        .add_enabled(has_images, egui::Button::new("Clear List").rounding(Rounding::same(8.0)))
+                        .clicked()
+                    {
+                        self.images.clear();
+                        self.selected = None;
+                        self.status = "Cleared.".to_string();
+                    }
+                });
+            });
+
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::default()
+                    .fill(theme::PANEL)
+                    .inner_margin(Margin::symmetric(16.0, 8.0))
+                    .stroke(Stroke::new(1.0_f32, theme::STROKE)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&self.status).color(theme::TEXT_MUTED));
+            });
+
+        egui::SidePanel::left("list")
+            .resizable(true)
+            .default_width(270.0)
+            .frame(
+                egui::Frame::default()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(12.0, 14.0))
+                    .stroke(Stroke::new(1.0_f32, theme::STROKE)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("IMAGES").size(12.0).strong().color(theme::TEXT_MUTED));
+                ui.add_space(8.0);
+                if self.images.is_empty() {
+                    ui.label(
+                        RichText::new("Drag & drop photos here, or click Add Images.")
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut clicked_idx = None;
+                    for (idx, entry) in self.images.iter().enumerate() {
+                        let selected = self.selected == Some(idx);
+
+                        let frame = egui::Frame::default()
+                            .fill(if selected {
+                                theme::ACCENT.gamma_multiply(0.35)
+                            } else {
+                                theme::PANEL
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if selected { theme::ACCENT } else { theme::STROKE },
+                            ))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(10.0, 8.0));
+
+                        let row = frame.show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                if entry.has_gps {
+                                    ui.label(RichText::new("📍").color(theme::DANGER));
+                                }
+                                ui.label(RichText::new(entry.file_name()).color(theme::TEXT));
+                                if entry.cleaned_to.is_some() {
+                                    ui.label(RichText::new("✔").color(theme::SUCCESS));
+                                }
+                            });
+                            if entry.high_risk_count > 0 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "⚠ {} privacy-sensitive field(s)",
+                                        entry.high_risk_count
+                                    ))
+                                    .color(theme::WARNING)
+                                    .small(),
+                                );
+                            }
+                        });
+
+                        let response = ui.interact(
+                            row.response.rect,
+                            ui.id().with(("image_row", idx)),
+                            egui::Sense::click(),
+                        );
+                        if response.clicked() {
+                            clicked_idx = Some(idx);
+                        }
+                        if response.hovered() && !selected {
+                            ui.painter().rect_stroke(
+                                row.response.rect,
+                                Rounding::same(8.0),
+                                Stroke::new(1.0_f32, theme::ACCENT.gamma_multiply(0.6)),
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                    }
+                    if let Some(idx) = clicked_idx {
+                        self.selected = Some(idx);
+                    }
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(theme::BG).inner_margin(Margin::same(18.0)))
+            .show(ctx, |ui| {
+                let Some(idx) = self.selected else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("Select an image on the left to view its metadata.")
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                    return;
+                };
+                let entry = &self.images[idx];
+
+                ui.horizontal_top(|ui| {
+                    egui::Frame::default()
+                        .fill(theme::PANEL)
+                        .stroke(Stroke::new(1.0_f32, theme::STROKE))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::same(14.0))
+                        .show(ui, |ui| {
+                            ui.set_width(300.0);
+                            // Frame content otherwise inherits the parent's layout direction
+                            // (LeftToRight, from the outer horizontal_top) — force vertical
+                            // stacking explicitly so these rows don't overlap.
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("PREVIEW").size(12.0).strong().color(theme::TEXT_MUTED));
+                                ui.add_space(6.0);
+                                if let Some(texture) = &entry.texture {
+                                    let avail = 272.0f32;
+                                    let size = texture.size_vec2();
+                                    let scale = (avail / size.x).min(1.0);
+                                    ui.add(egui::Image::new(texture).fit_to_exact_size(size * scale).rounding(Rounding::same(6.0)));
+                                } else if let Some(err) = &entry.load_error {
+                                    ui.colored_label(theme::DANGER, err);
+                                }
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Dimensions: {} x {}",
+                                        entry.image_size.0, entry.image_size.1
+                                    ))
+                                    .color(theme::TEXT_MUTED),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("File: {}", entry.path.display()))
+                                            .color(theme::TEXT_MUTED)
+                                            .small(),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(entry.path.display().to_string());
+                                ui.label(
+                                    RichText::new(format!("Size on disk: {} KB", entry.file_size / 1024))
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                if let Some(cleaned) = &entry.cleaned_to {
+                                    ui.add_space(6.0);
+                                    ui.colored_label(
+                                        theme::SUCCESS,
+                                        format!("✔ Cleaned copy saved: {}", cleaned.display()),
+                                    );
+                                }
+                            });
+                        });
+
+                    ui.add_space(4.0);
+
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("METADATA").size(12.0).strong().color(theme::TEXT_MUTED));
+                        ui.add_space(6.0);
+
+                        if entry.has_gps {
+                            egui::Frame::default()
+                                .fill(theme::DANGER.gamma_multiply(0.18))
+                                .stroke(Stroke::new(1.0_f32, theme::DANGER))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(Margin::symmetric(12.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "⚠ This photo contains GPS location data — it reveals where the photo was taken.",
+                                        )
+                                        .color(theme::TEXT)
+                                        .strong(),
+                                    );
+                                });
+                            ui.add_space(6.0);
+                        }
+                        if entry.high_risk_count > 0 || entry.medium_risk_count > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} high-risk and {} moderate-risk privacy field(s) found (highlighted below).",
+                                    entry.high_risk_count, entry.medium_risk_count
+                                ))
+                                .color(theme::TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                        }
+
+                        if entry.fields.is_empty() {
+                            ui.label(RichText::new("No EXIF metadata to display.").color(theme::TEXT_MUTED));
+                        } else {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                egui::Grid::new("exif_grid")
+                                    .num_columns(2)
+                                    .striped(true)
+                                    .min_col_width(200.0)
+                                    .spacing(egui::vec2(16.0, 6.0))
+                                    .show(ui, |ui| {
+                                        for field in &entry.fields {
+                                            let prefix = match field.privacy {
+                                                PrivacyLevel::High => "⚠ ",
+                                                PrivacyLevel::Medium => "• ",
+                                                PrivacyLevel::None => "",
+                                            };
+                                            let text_color = match field.privacy {
+                                                PrivacyLevel::High => theme::DANGER,
+                                                PrivacyLevel::Medium => theme::WARNING,
+                                                PrivacyLevel::None => theme::TEXT,
+                                            };
+                                            let tag_text =
+                                                RichText::new(format!("{prefix}{}", field.tag))
+                                                    .strong()
+                                                    .color(text_color);
+                                            let value_text = RichText::new(&field.value).color(theme::TEXT);
+                                            ui.label(tag_text);
+                                            ui.label(value_text);
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                        }
+                    });
+                });
+            });
+    }
+}
+
+const ICON_PNG: &[u8] = include_bytes!("../assets/icons/icon_512.png");
+
+fn load_icon() -> egui::IconData {
+    let image = image::load_from_memory(ICON_PNG)
+        .expect("bundled icon PNG should decode")
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    }
+}
+
+/// winit's `set_window_icon` is a documented no-op on macOS ("macOS doesn't have
+/// window icons"), so `ViewportBuilder::with_icon` alone never changes what shows
+/// in the Dock there. Setting it directly via `NSApplication` is what actually
+/// makes the Dock/Cmd+Tab icon show our ghost while running — including under
+/// plain `cargo run`, not just from a bundled .app.
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::AnyThread;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(ICON_PNG);
+    let image = NSImage::initWithData(NSImage::alloc(), &data);
+    if let Some(image) = image {
+        let app = NSApplication::sharedApplication(mtm);
+        unsafe { app.setApplicationIconImage(Some(&image)) };
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_dock_icon() {}
+
+fn main() -> eframe::Result<()> {
+    set_dock_icon();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1120.0, 680.0])
+            .with_drag_and_drop(true)
+            .with_icon(load_icon()),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Ghostframe",
+        options,
+        Box::new(|cc| {
+            configure_style(&cc.egui_ctx);
+            Ok(Box::new(AppState::default()))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_exif_field_count(path: &Path) -> usize {
+        let file = fs::File::open(path).unwrap();
+        let mut bufreader = std::io::BufReader::new(&file);
+        match exif::Reader::new().read_from_container(&mut bufreader) {
+            Ok(data) => data.fields().count(),
+            Err(_) => 0,
+        }
+    }
+
+    #[test]
+    fn strip_jpeg_removes_exif() {
+        let src = Path::new(
+            "/private/tmp/claude-501/-Users-yeno-Documents-git-exif/dd516d69-22fc-4ce8-8322-bee77ff398c4/scratchpad/test.jpg",
+        );
+        let dest = Path::new("/tmp/test_stripped.jpg");
+
+        let before = read_exif_field_count(src);
+        assert!(before > 0, "fixture should have EXIF fields before stripping");
+
+        strip_file_metadata(src, dest).expect("stripping should succeed");
+
+        let after = read_exif_field_count(dest);
+        assert_eq!(after, 0, "EXIF fields should be gone after stripping");
+
+        let img = image::open(dest).expect("stripped file should still be a valid image");
+        assert_eq!(img.width(), 400);
+        assert_eq!(img.height(), 400);
+    }
+
+    #[test]
+    fn gps_tag_is_high_privacy() {
+        assert_eq!(privacy_level_for(Tag::GPSLatitude), PrivacyLevel::High);
+        assert_eq!(privacy_level_for(Tag::GPSLongitude), PrivacyLevel::High);
+        assert_eq!(privacy_level_for(Tag::BodySerialNumber), PrivacyLevel::High);
+        assert_eq!(privacy_level_for(Tag::Make), PrivacyLevel::Medium);
+        assert_eq!(privacy_level_for(Tag::XResolution), PrivacyLevel::None);
+    }
+
+    fn read_exif_fields(path: &Path) -> Vec<exif::Tag> {
+        let file = fs::File::open(path).unwrap();
+        let mut bufreader = std::io::BufReader::new(&file);
+        match exif::Reader::new().read_from_container(&mut bufreader) {
+            Ok(data) => data.fields().map(|f| f.tag).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn strip_heic_removes_exif_and_gps() {
+        let src = Path::new(
+            "/private/tmp/claude-501/-Users-yeno-Documents-git-exif/dd516d69-22fc-4ce8-8322-bee77ff398c4/scratchpad/test.heic",
+        );
+        let dest = Path::new("/tmp/test_stripped.heic");
+
+        let before = read_exif_fields(src);
+        assert!(
+            before.iter().any(|t| privacy_level_for(*t) != PrivacyLevel::None),
+            "HEIC fixture should have privacy-sensitive fields before stripping"
+        );
+
+        strip_file_metadata(src, dest).expect("stripping HEIC should succeed");
+
+        // little_exif keeps a handful of TIFF-compliance defaults (e.g.
+        // resolution) but must remove anything privacy-sensitive, GPS above all.
+        let after = read_exif_fields(dest);
+        assert!(
+            after.iter().all(|t| privacy_level_for(*t) == PrivacyLevel::None),
+            "no privacy-sensitive fields should survive stripping, found: {after:?}"
+        );
+        assert!(
+            !after.iter().any(|t| t.context() == ExifContext::Gps),
+            "GPS data must be gone after stripping"
+        );
+    }
+
+    #[test]
+    fn heic_preview_decodes_via_sips() {
+        let src = Path::new(
+            "/private/tmp/claude-501/-Users-yeno-Documents-git-exif/dd516d69-22fc-4ce8-8322-bee77ff398c4/scratchpad/test.heic",
+        );
+        let img = decode_for_preview(src).expect("HEIC preview should decode via sips");
+        assert_eq!(img.width(), 400);
+        assert_eq!(img.height(), 400);
+    }
+}
