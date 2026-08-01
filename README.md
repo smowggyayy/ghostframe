@@ -6,7 +6,6 @@
 <p align="center">See what's hiding in your photos — and wipe it before you share.</p>
 
 ## Download
-
 | 🍎 macOS | 🪟 Windows | 🐧 Linux |
 |---|---|---|
 | [Ghostframe-macos.zip](https://github.com/smowggyayy/ghostframe/releases/latest/download/Ghostframe-macos.zip) | [Ghostframe-windows.zip](https://github.com/smowggyayy/ghostframe/releases/latest/download/Ghostframe-windows.zip) | [ghostframe-linux-x86_64.tar.gz](https://github.com/smowggyayy/ghostframe/releases/latest/download/ghostframe-linux-x86_64.tar.gz) |

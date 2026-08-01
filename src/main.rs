@@ -1281,106 +1281,110 @@ impl eframe::App for AppState {
                 };
                 let entry = &self.images[idx];
 
-                ui.horizontal_top(|ui| {
-                    egui::Frame::default()
-                        .fill(theme::PANEL)
-                        .stroke(Stroke::new(1.0_f32, theme::STROKE))
-                        .rounding(Rounding::same(10.0))
-                        .inner_margin(Margin::same(14.0))
-                        .show(ui, |ui| {
-                            ui.set_width(300.0);
-                            // Frame content otherwise inherits the parent's layout direction
-                            // (LeftToRight, from the outer horizontal_top) — force vertical
-                            // stacking explicitly so these rows don't overlap.
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("PREVIEW").size(12.0).strong().color(theme::TEXT_MUTED));
+                // One scroll area for the whole panel body — otherwise content that
+                // overflows a short window (like the removed-fields card below) has
+                // no way to be reached, since it sits outside the metadata grid's
+                // own inner scroll region.
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        egui::Frame::default()
+                            .fill(theme::PANEL)
+                            .stroke(Stroke::new(1.0_f32, theme::STROKE))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(Margin::same(14.0))
+                            .show(ui, |ui| {
+                                ui.set_width(300.0);
+                                // Frame content otherwise inherits the parent's layout direction
+                                // (LeftToRight, from the outer horizontal_top) — force vertical
+                                // stacking explicitly so these rows don't overlap.
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new("PREVIEW").size(12.0).strong().color(theme::TEXT_MUTED));
+                                    ui.add_space(6.0);
+                                    if let Some(texture) = &entry.texture {
+                                        let avail = 272.0f32;
+                                        let size = texture.size_vec2();
+                                        let scale = (avail / size.x).min(1.0);
+                                        ui.add(egui::Image::new(texture).fit_to_exact_size(size * scale).rounding(Rounding::same(6.0)));
+                                    } else if let Some(err) = &entry.load_error {
+                                        ui.colored_label(theme::DANGER, err);
+                                    }
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Dimensions: {} x {}",
+                                            entry.image_size.0, entry.image_size.1
+                                        ))
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("File: {}", entry.path.display()))
+                                                .color(theme::TEXT_MUTED)
+                                                .small(),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(entry.path.display().to_string());
+                                    ui.label(
+                                        RichText::new(format!("Size on disk: {} KB", entry.file_size / 1024))
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                    if let Some(cleaned) = &entry.cleaned_to {
+                                        ui.add_space(6.0);
+                                        ui.colored_label(
+                                            theme::SUCCESS,
+                                            format!("✔ Cleaned copy saved: {}", cleaned.display()),
+                                        );
+                                        if entry.removed_fields.is_empty() {
+                                            ui.label(
+                                                RichText::new("Nothing needed removing.")
+                                                    .color(theme::TEXT_MUTED)
+                                                    .small(),
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+
+                        ui.add_space(4.0);
+
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("METADATA").size(12.0).strong().color(theme::TEXT_MUTED));
+                            ui.add_space(6.0);
+
+                            if entry.has_gps {
+                                egui::Frame::default()
+                                    .fill(theme::DANGER.gamma_multiply(0.18))
+                                    .stroke(Stroke::new(1.0_f32, theme::DANGER))
+                                    .rounding(Rounding::same(8.0))
+                                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "⚠ This photo contains GPS location data — it reveals where the photo was taken.",
+                                            )
+                                            .color(theme::TEXT)
+                                            .strong(),
+                                        );
+                                    });
                                 ui.add_space(6.0);
-                                if let Some(texture) = &entry.texture {
-                                    let avail = 272.0f32;
-                                    let size = texture.size_vec2();
-                                    let scale = (avail / size.x).min(1.0);
-                                    ui.add(egui::Image::new(texture).fit_to_exact_size(size * scale).rounding(Rounding::same(6.0)));
-                                } else if let Some(err) = &entry.load_error {
-                                    ui.colored_label(theme::DANGER, err);
-                                }
-                                ui.add_space(8.0);
-                                ui.separator();
-                                ui.add_space(4.0);
+                            }
+                            if entry.high_risk_count > 0 || entry.medium_risk_count > 0 {
                                 ui.label(
                                     RichText::new(format!(
-                                        "Dimensions: {} x {}",
-                                        entry.image_size.0, entry.image_size.1
+                                        "{} high-risk and {} moderate-risk privacy field(s) found (highlighted below).",
+                                        entry.high_risk_count, entry.medium_risk_count
                                     ))
                                     .color(theme::TEXT_MUTED),
                                 );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("File: {}", entry.path.display()))
-                                            .color(theme::TEXT_MUTED)
-                                            .small(),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(entry.path.display().to_string());
-                                ui.label(
-                                    RichText::new(format!("Size on disk: {} KB", entry.file_size / 1024))
-                                        .color(theme::TEXT_MUTED),
-                                );
-                                if let Some(cleaned) = &entry.cleaned_to {
-                                    ui.add_space(6.0);
-                                    ui.colored_label(
-                                        theme::SUCCESS,
-                                        format!("✔ Cleaned copy saved: {}", cleaned.display()),
-                                    );
-                                    if entry.removed_fields.is_empty() {
-                                        ui.label(
-                                            RichText::new("Nothing needed removing.")
-                                                .color(theme::TEXT_MUTED)
-                                                .small(),
-                                        );
-                                    }
-                                }
-                            });
-                        });
+                                ui.add_space(4.0);
+                            }
 
-                    ui.add_space(4.0);
-
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("METADATA").size(12.0).strong().color(theme::TEXT_MUTED));
-                        ui.add_space(6.0);
-
-                        if entry.has_gps {
-                            egui::Frame::default()
-                                .fill(theme::DANGER.gamma_multiply(0.18))
-                                .stroke(Stroke::new(1.0_f32, theme::DANGER))
-                                .rounding(Rounding::same(8.0))
-                                .inner_margin(Margin::symmetric(12.0, 8.0))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(
-                                            "⚠ This photo contains GPS location data — it reveals where the photo was taken.",
-                                        )
-                                        .color(theme::TEXT)
-                                        .strong(),
-                                    );
-                                });
-                            ui.add_space(6.0);
-                        }
-                        if entry.high_risk_count > 0 || entry.medium_risk_count > 0 {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} high-risk and {} moderate-risk privacy field(s) found (highlighted below).",
-                                    entry.high_risk_count, entry.medium_risk_count
-                                ))
-                                .color(theme::TEXT_MUTED),
-                            );
-                            ui.add_space(4.0);
-                        }
-
-                        if entry.fields.is_empty() {
-                            ui.label(RichText::new("No EXIF metadata to display.").color(theme::TEXT_MUTED));
-                        } else {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
+                            if entry.fields.is_empty() {
+                                ui.label(RichText::new("No EXIF metadata to display.").color(theme::TEXT_MUTED));
+                            } else {
                                 egui::Grid::new("exif_grid")
                                     .num_columns(2)
                                     .striped(true)
@@ -1408,35 +1412,35 @@ impl eframe::App for AppState {
                                             ui.end_row();
                                         }
                                     });
-                            });
-                        }
-                    });
-                });
-
-                if entry.cleaned_to.is_some() && !entry.removed_fields.is_empty() {
-                    ui.add_space(12.0);
-                    egui::Frame::default()
-                        .fill(theme::SUCCESS.gamma_multiply(0.16))
-                        .stroke(Stroke::new(1.0_f32, theme::SUCCESS))
-                        .rounding(Rounding::same(10.0))
-                        .inner_margin(Margin::symmetric(14.0, 12.0))
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "✔ Removed {} field(s)",
-                                        entry.removed_fields.len()
-                                    ))
-                                    .color(theme::TEXT)
-                                    .strong(),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(entry.removed_fields.join(", ")).color(theme::TEXT_MUTED),
-                                );
-                            });
+                            }
                         });
-                }
+                    });
+
+                    if entry.cleaned_to.is_some() && !entry.removed_fields.is_empty() {
+                        ui.add_space(12.0);
+                        egui::Frame::default()
+                            .fill(theme::SUCCESS.gamma_multiply(0.16))
+                            .stroke(Stroke::new(1.0_f32, theme::SUCCESS))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(Margin::symmetric(14.0, 12.0))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "✔ Removed {} field(s)",
+                                            entry.removed_fields.len()
+                                        ))
+                                        .color(theme::TEXT)
+                                        .strong(),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(entry.removed_fields.join(", ")).color(theme::TEXT_MUTED),
+                                    );
+                                });
+                            });
+                    }
+                });
             });
     }
 }
