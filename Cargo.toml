@@ -1,6 +1,6 @@
 [package]
 name = "ghostframe"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 
 [dependencies]
@@ -12,6 +12,7 @@ kamadak-exif = "0.5"
 img-parts = "0.3"
 little_exif = "0.6.23"
 tempfile = "3.27.0"
+walkdir = "2.5.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"

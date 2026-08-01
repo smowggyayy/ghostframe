@@ -99,6 +99,7 @@ struct ExifField {
     tag: String,
     value: String,
     privacy: PrivacyLevel,
+    is_gps: bool,
 }
 
 struct ImageEntry {
@@ -112,6 +113,7 @@ struct ImageEntry {
     medium_risk_count: usize,
     has_gps: bool,
     cleaned_to: Option<PathBuf>,
+    removed_fields: Vec<String>,
     load_error: Option<String>,
 }
 
@@ -146,6 +148,71 @@ fn privacy_level_for(tag: Tag) -> PrivacyLevel {
     }
 }
 
+/// Reads and formats every EXIF field in a file, sorted highest-privacy-risk first.
+/// Shared by the initial load (for display) and the post-cleanup re-scan (for the
+/// before/after removed-fields summary), so both always agree on field identity.
+fn read_exif_fields(path: &Path) -> Vec<ExifField> {
+    let mut fields = Vec::new();
+
+    if let Ok(file) = fs::File::open(path) {
+        let mut bufreader = std::io::BufReader::new(&file);
+        if let Ok(exif_data) = exif::Reader::new().read_from_container(&mut bufreader) {
+            for f in exif_data.fields() {
+                let privacy = privacy_level_for(f.tag);
+                let scope = if f.ifd_num == In::THUMBNAIL {
+                    "thumbnail"
+                } else {
+                    "primary"
+                };
+                fields.push(ExifField {
+                    tag: format!("{} ({scope})", f.tag),
+                    value: f.display_value().with_unit(&exif_data).to_string(),
+                    privacy,
+                    is_gps: f.tag.context() == ExifContext::Gps,
+                });
+            }
+            fields.sort_by(|a, b| b.privacy.cmp(&a.privacy).then(a.tag.cmp(&b.tag)));
+        }
+    }
+
+    fields
+}
+
+/// Turns a tag identifier like "GPSLatitude (primary)" into "GPS Latitude" for
+/// display in the removed-fields summary: drops the scope suffix and splits
+/// CamelCase/acronym boundaries into separate words.
+fn humanize_tag_name(tag: &str) -> String {
+    let base = tag.split(" (").next().unwrap_or(tag);
+    let chars: Vec<char> = base.chars().collect();
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if i > 0 && c.is_uppercase() {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            let boundary = prev.is_lowercase()
+                || prev.is_numeric()
+                || (prev.is_uppercase() && next.is_some_and(|n| n.is_lowercase()));
+            if boundary {
+                out.push(' ');
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Diffs the fields present before cleaning against what's left in the cleaned
+/// output file, returning human-readable names of everything that got removed.
+fn compute_removed_summary(before: &[ExifField], dest: &Path) -> Vec<String> {
+    let after = read_exif_fields(dest);
+    let after_tags: std::collections::HashSet<&str> = after.iter().map(|f| f.tag.as_str()).collect();
+    before
+        .iter()
+        .filter(|f| !after_tags.contains(f.tag.as_str()))
+        .map(|f| humanize_tag_name(&f.tag))
+        .collect()
+}
+
 fn load_entry(ctx: &egui::Context, path: PathBuf) -> ImageEntry {
     let mut entry = ImageEntry {
         path: path.clone(),
@@ -158,6 +225,7 @@ fn load_entry(ctx: &egui::Context, path: PathBuf) -> ImageEntry {
         medium_risk_count: 0,
         has_gps: false,
         cleaned_to: None,
+        removed_fields: Vec::new(),
         load_error: None,
     };
 
@@ -189,36 +257,18 @@ fn load_entry(ctx: &egui::Context, path: PathBuf) -> ImageEntry {
         }
     }
 
-    if let Ok(file) = fs::File::open(&path) {
-        let mut bufreader = std::io::BufReader::new(&file);
-        if let Ok(exif_data) = exif::Reader::new().read_from_container(&mut bufreader) {
-            for f in exif_data.fields() {
-                let privacy = privacy_level_for(f.tag);
-                let scope = if f.ifd_num == In::THUMBNAIL {
-                    "thumbnail"
-                } else {
-                    "primary"
-                };
-                entry.fields.push(ExifField {
-                    tag: format!("{} ({scope})", f.tag),
-                    value: f.display_value().with_unit(&exif_data).to_string(),
-                    privacy,
-                });
-                match privacy {
-                    PrivacyLevel::High => entry.high_risk_count += 1,
-                    PrivacyLevel::Medium => entry.medium_risk_count += 1,
-                    PrivacyLevel::None => {}
-                }
-                if f.tag.context() == ExifContext::Gps {
-                    entry.has_gps = true;
-                }
-            }
-            entry
-                .fields
-                .sort_by(|a, b| b.privacy.cmp(&a.privacy).then(a.tag.cmp(&b.tag)));
-            entry.has_metadata = !entry.fields.is_empty();
+    entry.fields = read_exif_fields(&path);
+    for f in &entry.fields {
+        match f.privacy {
+            PrivacyLevel::High => entry.high_risk_count += 1,
+            PrivacyLevel::Medium => entry.medium_risk_count += 1,
+            PrivacyLevel::None => {}
+        }
+        if f.is_gps {
+            entry.has_gps = true;
         }
     }
+    entry.has_metadata = !entry.fields.is_empty();
 
     entry
 }
@@ -274,7 +324,23 @@ fn decode_for_preview(path: &Path) -> Result<image::DynamicImage, String> {
     }
 }
 
-fn strip_file_metadata(source: &Path, dest: &Path) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemovalMode {
+    /// Strip every metadata field, including harmless ones like color profile.
+    All,
+    /// Keep harmless fields, strip only what's flagged privacy-sensitive
+    /// (GPS, camera/lens identifiers, serial numbers, timestamps, etc.).
+    PrivacyOnly,
+}
+
+fn strip_file_metadata(source: &Path, dest: &Path, mode: RemovalMode) -> Result<(), String> {
+    match mode {
+        RemovalMode::All => strip_all_metadata(source, dest),
+        RemovalMode::PrivacyOnly => strip_privacy_sensitive_metadata(source, dest),
+    }
+}
+
+fn strip_all_metadata(source: &Path, dest: &Path) -> Result<(), String> {
     let ext = source
         .extension()
         .and_then(|e| e.to_str())
@@ -325,6 +391,60 @@ fn strip_file_metadata(source: &Path, dest: &Path) -> Result<(), String> {
     }
 }
 
+/// All standard GPS IFD tag numbers (lat/long/altitude/timestamp/etc.), plus the
+/// IFD0 pointer tag that links to the GPS IFD in the first place.
+const GPS_TAG_HEXES: std::ops::RangeInclusive<u16> = 0x0000..=0x001f;
+const GPS_INFO_HEX: u16 = 0x8825;
+
+/// (tag number, IFD group) pairs for every non-GPS tag `privacy_level_for` flags
+/// as High or Medium risk — kept in sync with that function by hand, since
+/// little_exif's tag enum and kamadak-exif's don't share a common type.
+const PRIVACY_SENSITIVE_HEXES: &[(u16, little_exif::ifd::ExifTagGroup)] = &[
+    (0x010f, little_exif::ifd::ExifTagGroup::GENERIC), // Make
+    (0x0110, little_exif::ifd::ExifTagGroup::GENERIC), // Model
+    (0x0131, little_exif::ifd::ExifTagGroup::GENERIC), // Software
+    (0x013b, little_exif::ifd::ExifTagGroup::GENERIC), // Artist
+    (0x9003, little_exif::ifd::ExifTagGroup::EXIF),    // DateTimeOriginal
+    (0x9004, little_exif::ifd::ExifTagGroup::EXIF),    // DateTimeDigitized
+    (0x9286, little_exif::ifd::ExifTagGroup::EXIF),    // UserComment
+    (0xa420, little_exif::ifd::ExifTagGroup::EXIF),    // ImageUniqueID
+    (0xa430, little_exif::ifd::ExifTagGroup::EXIF),    // CameraOwnerName
+    (0xa431, little_exif::ifd::ExifTagGroup::EXIF),    // BodySerialNumber
+    (0xa433, little_exif::ifd::ExifTagGroup::EXIF),    // LensMake
+    (0xa434, little_exif::ifd::ExifTagGroup::EXIF),    // LensModel
+    (0xa435, little_exif::ifd::ExifTagGroup::EXIF),    // LensSerialNumber
+];
+
+fn strip_privacy_sensitive_metadata(source: &Path, dest: &Path) -> Result<(), String> {
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let supported =
+        matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "tiff" | "tif") || is_heic_like(&ext);
+    if !supported {
+        return Err(format!(
+            "Metadata removal isn't supported for .{ext} files (JPEG, PNG, WebP, TIFF and HEIC/HEIF/AVIF are supported)."
+        ));
+    }
+
+    fs::copy(source, dest).map_err(|e| e.to_string())?;
+
+    let mut metadata =
+        little_exif::metadata::Metadata::new_from_path(dest).map_err(|e| e.to_string())?;
+    for hex in GPS_TAG_HEXES {
+        metadata.remove_tag_by_hex_group(hex, little_exif::ifd::ExifTagGroup::GPS);
+    }
+    metadata.remove_tag_by_hex_group(GPS_INFO_HEX, little_exif::ifd::ExifTagGroup::GENERIC);
+    for &(hex, group) in PRIVACY_SENSITIVE_HEXES {
+        metadata.remove_tag_by_hex_group(hex, group);
+    }
+    metadata.write_to_file(dest).map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
 fn default_clean_path(source: &Path) -> PathBuf {
     let stem = source
         .file_stem()
@@ -345,6 +465,48 @@ fn default_clean_path(source: &Path) -> PathBuf {
 const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "tif", "heic", "heif", "avif",
 ];
+
+/// Caps how many files a single dropped folder can contribute, so accidentally
+/// dragging in something huge (an entire Pictures library) doesn't hang the UI —
+/// `load_entry` decodes and generates a preview texture for each one synchronously.
+const MAX_FILES_PER_FOLDER: usize = 500;
+
+/// Expands any dropped/selected directories into the image files inside them
+/// (recursively), leaving plain file paths untouched. Individual files picked via
+/// the file dialog are never directories, so this is a no-op for that path.
+fn expand_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
+    let mut result = Vec::new();
+    let mut truncated = false;
+
+    for path in paths {
+        if path.is_dir() {
+            let mut found: Vec<PathBuf> = walkdir::WalkDir::new(&path)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+                        .unwrap_or(false)
+                })
+                .map(|e| e.path().to_path_buf())
+                .collect();
+            found.sort();
+            if result.len() + found.len() > MAX_FILES_PER_FOLDER {
+                let remaining = MAX_FILES_PER_FOLDER.saturating_sub(result.len());
+                found.truncate(remaining);
+                truncated = true;
+            }
+            result.extend(found);
+        } else {
+            result.push(path);
+        }
+    }
+
+    (result, truncated)
+}
 
 /// macOS's blocking `NSOpenPanel` (`rfd::FileDialog`, via `runModal`) nests a nested
 /// AppKit run loop inside winit's event handling. Certain interactions inside that
@@ -448,6 +610,7 @@ struct AppState {
     selected: Option<usize>,
     status: String,
     pending_dialog: Option<PendingDialog>,
+    removal_mode: RemovalMode,
 }
 
 impl Default for AppState {
@@ -457,12 +620,14 @@ impl Default for AppState {
             selected: None,
             status: "Open or drop one or more images to inspect their metadata.".to_string(),
             pending_dialog: None,
+            removal_mode: RemovalMode::All,
         }
     }
 }
 
 impl AppState {
     fn add_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let (paths, truncated) = expand_paths(paths);
         if paths.is_empty() {
             return;
         }
@@ -472,15 +637,21 @@ impl AppState {
             added += 1;
         }
         self.selected = Some(self.images.len() - 1);
-        self.status = format!(
-            "Loaded {added} image(s). {} total.",
-            self.images.len()
-        );
+        self.status = if truncated {
+            format!(
+                "Loaded {added} image(s). {} total. A dropped folder had more than {MAX_FILES_PER_FOLDER} images, so the rest were skipped.",
+                self.images.len()
+            )
+        } else {
+            format!("Loaded {added} image(s). {} total.", self.images.len())
+        };
     }
 
     fn strip_all_to_dir(&mut self, out_dir: PathBuf) {
+        let mode = self.removal_mode;
         let mut ok = 0;
         let mut failed = 0;
+        let mut gps_removed = 0;
         for entry in &mut self.images {
             let mut dest = out_dir.join(entry.file_name());
             // Avoid clobbering an existing file in the destination folder.
@@ -502,8 +673,13 @@ impl AppState {
                 n += 1;
             }
 
-            match strip_file_metadata(&entry.path, &dest) {
+            match strip_file_metadata(&entry.path, &dest, mode) {
                 Ok(()) => {
+                    let removed = compute_removed_summary(&entry.fields, &dest);
+                    if entry.has_gps && removed.iter().any(|r| r.starts_with("GPS")) {
+                        gps_removed += 1;
+                    }
+                    entry.removed_fields = removed;
                     entry.cleaned_to = Some(dest);
                     ok += 1;
                 }
@@ -512,10 +688,14 @@ impl AppState {
         }
 
         self.status = if failed == 0 {
-            format!("Removed metadata from {ok} image(s), saved to {}", out_dir.display())
+            format!(
+                "Removed metadata from {ok} image(s) — including GPS location from {gps_removed} of them — saved to {}",
+                out_dir.display()
+            )
         } else {
             format!(
-                "Removed metadata from {ok} image(s); {failed} failed (unsupported format?) — saved to {}",
+                "Removed metadata from {ok} image(s) — including GPS location from {gps_removed} of them; \
+                 {failed} failed (unsupported format?) — saved to {}",
                 out_dir.display()
             )
         };
@@ -540,11 +720,26 @@ impl AppState {
                 }
             },
             PendingDialog::RemoveSelected { idx, source, rx } => match rx.try_recv() {
-                Ok(Some(dest)) => match strip_file_metadata(&source, &dest) {
+                Ok(Some(dest)) => match strip_file_metadata(&source, &dest, self.removal_mode) {
                     Ok(()) => {
-                        self.status = format!("Saved metadata-free copy to {}", dest.display());
+                        let removed = self
+                            .images
+                            .get(idx)
+                            .map(|entry| compute_removed_summary(&entry.fields, &dest))
+                            .unwrap_or_default();
+                        self.status = if removed.is_empty() {
+                            format!("Saved metadata-free copy to {}", dest.display())
+                        } else {
+                            format!(
+                                "Removed {} field(s) ({}) — saved to {}",
+                                removed.len(),
+                                removed.join(", "),
+                                dest.display()
+                            )
+                        };
                         if let Some(entry) = self.images.get_mut(idx) {
                             entry.cleaned_to = Some(dest);
+                            entry.removed_fields = removed;
                         }
                     }
                     Err(e) => self.status = format!("Failed to remove metadata: {e}"),
@@ -657,6 +852,31 @@ impl eframe::App for AppState {
                         self.images.clear();
                         self.selected = None;
                         self.status = "Cleared.".to_string();
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Remove:").color(theme::TEXT_MUTED).small());
+                    if ui
+                        .selectable_label(self.removal_mode == RemovalMode::All, "All metadata")
+                        .on_hover_text("Strips everything, including harmless fields like color profile.")
+                        .clicked()
+                    {
+                        self.removal_mode = RemovalMode::All;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.removal_mode == RemovalMode::PrivacyOnly,
+                            "Privacy-sensitive only",
+                        )
+                        .on_hover_text(
+                            "Keeps harmless fields (color profile, resolution) but strips GPS location, \
+                             camera/lens identifiers, serial numbers, and timestamps.",
+                        )
+                        .clicked()
+                    {
+                        self.removal_mode = RemovalMode::PrivacyOnly;
                     }
                 });
             });
@@ -820,6 +1040,28 @@ impl eframe::App for AppState {
                                         theme::SUCCESS,
                                         format!("✔ Cleaned copy saved: {}", cleaned.display()),
                                     );
+                                    if entry.removed_fields.is_empty() {
+                                        ui.label(
+                                            RichText::new("Nothing needed removing.")
+                                                .color(theme::TEXT_MUTED)
+                                                .small(),
+                                        );
+                                    } else {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Removed {} field(s):",
+                                                entry.removed_fields.len()
+                                            ))
+                                            .color(theme::TEXT_MUTED)
+                                            .small(),
+                                        );
+                                        ui.label(
+                                            RichText::new(entry.removed_fields.join(", "))
+                                                .color(theme::TEXT_MUTED)
+                                                .small(),
+                                        );
+                                    }
                                 }
                             });
                         });
@@ -974,14 +1216,14 @@ mod tests {
     #[test]
     fn strip_jpeg_removes_exif() {
         let src = Path::new(
-            "/private/tmp/claude-501/-Users-yeno-Documents-git-exif/dd516d69-22fc-4ce8-8322-bee77ff398c4/scratchpad/test.jpg",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test.jpg"),
         );
         let dest = Path::new("/tmp/test_stripped.jpg");
 
         let before = read_exif_field_count(src);
         assert!(before > 0, "fixture should have EXIF fields before stripping");
 
-        strip_file_metadata(src, dest).expect("stripping should succeed");
+        strip_file_metadata(src, dest, RemovalMode::All).expect("stripping should succeed");
 
         let after = read_exif_field_count(dest);
         assert_eq!(after, 0, "EXIF fields should be gone after stripping");
@@ -1000,7 +1242,7 @@ mod tests {
         assert_eq!(privacy_level_for(Tag::XResolution), PrivacyLevel::None);
     }
 
-    fn read_exif_fields(path: &Path) -> Vec<exif::Tag> {
+    fn read_exif_tags(path: &Path) -> Vec<exif::Tag> {
         let file = fs::File::open(path).unwrap();
         let mut bufreader = std::io::BufReader::new(&file);
         match exif::Reader::new().read_from_container(&mut bufreader) {
@@ -1012,21 +1254,21 @@ mod tests {
     #[test]
     fn strip_heic_removes_exif_and_gps() {
         let src = Path::new(
-            "/private/tmp/claude-501/-Users-yeno-Documents-git-exif/dd516d69-22fc-4ce8-8322-bee77ff398c4/scratchpad/test.heic",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test.heic"),
         );
         let dest = Path::new("/tmp/test_stripped.heic");
 
-        let before = read_exif_fields(src);
+        let before = read_exif_tags(src);
         assert!(
             before.iter().any(|t| privacy_level_for(*t) != PrivacyLevel::None),
             "HEIC fixture should have privacy-sensitive fields before stripping"
         );
 
-        strip_file_metadata(src, dest).expect("stripping HEIC should succeed");
+        strip_file_metadata(src, dest, RemovalMode::All).expect("stripping HEIC should succeed");
 
         // little_exif keeps a handful of TIFF-compliance defaults (e.g.
         // resolution) but must remove anything privacy-sensitive, GPS above all.
-        let after = read_exif_fields(dest);
+        let after = read_exif_tags(dest);
         assert!(
             after.iter().all(|t| privacy_level_for(*t) == PrivacyLevel::None),
             "no privacy-sensitive fields should survive stripping, found: {after:?}"
@@ -1040,10 +1282,94 @@ mod tests {
     #[test]
     fn heic_preview_decodes_via_sips() {
         let src = Path::new(
-            "/private/tmp/claude-501/-Users-yeno-Documents-git-exif/dd516d69-22fc-4ce8-8322-bee77ff398c4/scratchpad/test.heic",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test.heic"),
         );
         let img = decode_for_preview(src).expect("HEIC preview should decode via sips");
         assert_eq!(img.width(), 400);
         assert_eq!(img.height(), 400);
+    }
+
+    #[test]
+    fn privacy_only_strip_keeps_benign_fields_removes_sensitive_ones() {
+        let src = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test.jpg"),
+        );
+        let dest = Path::new("/tmp/test_privacy_only.jpg");
+
+        strip_file_metadata(src, dest, RemovalMode::PrivacyOnly)
+            .expect("privacy-only stripping should succeed");
+
+        let after = read_exif_tags(dest);
+        assert!(
+            !after.iter().any(|t| t.context() == ExifContext::Gps),
+            "GPS must be removed in privacy-only mode, found: {after:?}"
+        );
+        assert!(!after.contains(&Tag::Make), "Make must be removed in privacy-only mode");
+        assert!(!after.contains(&Tag::Model), "Model must be removed in privacy-only mode");
+        assert!(
+            after.contains(&Tag::XResolution),
+            "benign XResolution should survive privacy-only removal, found: {after:?}"
+        );
+
+        let img = image::open(dest).expect("privacy-only stripped file should still be a valid image");
+        assert_eq!(img.width(), 400);
+        assert_eq!(img.height(), 400);
+    }
+
+    #[test]
+    fn humanize_tag_name_splits_camel_case_and_acronyms() {
+        assert_eq!(humanize_tag_name("GPSLatitude (primary)"), "GPS Latitude");
+        assert_eq!(humanize_tag_name("DateTimeOriginal (primary)"), "Date Time Original");
+        assert_eq!(humanize_tag_name("ImageUniqueID (primary)"), "Image Unique ID");
+        assert_eq!(humanize_tag_name("Make (primary)"), "Make");
+    }
+
+    #[test]
+    fn compute_removed_summary_lists_gps_and_camera_fields() {
+        let src = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test.jpg"),
+        );
+        let dest = Path::new("/tmp/test_summary.jpg");
+
+        let before = read_exif_fields(src);
+        strip_file_metadata(src, dest, RemovalMode::All).expect("stripping should succeed");
+        let removed = compute_removed_summary(&before, dest);
+
+        assert!(
+            removed.iter().any(|r| r.starts_with("GPS")),
+            "summary should mention a GPS field, got: {removed:?}"
+        );
+        assert!(
+            removed.contains(&"Make".to_string()),
+            "summary should mention Make, got: {removed:?}"
+        );
+    }
+
+    #[test]
+    fn expand_paths_walks_folder_for_supported_images_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+
+        let img_path = nested.join("photo.jpg");
+        fs::write(&img_path, b"pretend jpeg bytes").unwrap();
+        fs::write(dir.path().join("notes.txt"), b"not an image").unwrap();
+
+        let (expanded, truncated) = expand_paths(vec![dir.path().to_path_buf()]);
+
+        assert!(!truncated);
+        assert_eq!(expanded, vec![img_path]);
+    }
+
+    #[test]
+    fn expand_paths_leaves_plain_files_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("a.png");
+        fs::write(&img_path, b"pretend png bytes").unwrap();
+
+        let (expanded, truncated) = expand_paths(vec![img_path.clone()]);
+
+        assert!(!truncated);
+        assert_eq!(expanded, vec![img_path]);
     }
 }

@@ -21,14 +21,18 @@ Every photo you take carries invisible baggage: camera model, timestamps, and of
 
 - Works with JPEG, PNG, WebP, HEIC/HEIF (iPhone photos), and TIFF
 - Flags GPS location and other privacy-sensitive fields so they're easy to spot
+- Choose to wipe everything, or just the privacy-sensitive stuff — keeping harmless things like color profile intact
+- Drop in a whole folder of photos, not just one at a time
+- Shows exactly what got removed from each photo, so you know it actually worked
 - Clean up one photo, or a whole batch at once
 - Everything happens locally on your machine — nothing is uploaded anywhere
 
 ## How to use
 
-1. **Open Ghostframe**, then drag a photo (or a bunch of them) into the window — or click **Add Images…**
+1. **Open Ghostframe**, then drag a photo — or a whole folder of them — into the window, or click **Add Images…**
 2. **Look it over.** Anything risky, like GPS location, shows up highlighted so it's easy to spot.
-3. Click **Remove Metadata** on a single photo, or **Remove Metadata (All)** to clean everything you've loaded at once.
-4. Choose where to save the cleaned copy — your original photo is never touched.
+3. Pick a removal mode: **All metadata** wipes everything, **Privacy-sensitive only** keeps the harmless stuff and just strips what could identify you.
+4. Click **Remove Metadata** on a single photo, or **Remove Metadata (All)** to clean everything you've loaded at once.
+5. Choose where to save the cleaned copy — your original photo is never touched. Ghostframe shows you exactly what was removed.
 
 That's it. The cleaned photo looks identical, just without the hidden info riding along inside it.
