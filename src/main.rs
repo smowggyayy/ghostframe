@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+#[cfg(target_os = "macos")]
 use std::thread;
 
 use eframe::egui;
@@ -353,6 +354,17 @@ const IMAGE_EXTENSIONS: &[&str] = &[
 /// handled"). `rfd::AsyncFileDialog` instead uses a non-blocking sheet
 /// (`beginSheetModalForWindow:completionHandler:`), so we drive it to completion on a
 /// background thread and hand the result back through a channel polled each frame.
+///
+/// This reentrancy guard is specific to winit's macOS/AppKit backend, so the
+/// workaround is scoped to macOS only. On Linux, `rfd`'s async path goes through the
+/// XDG desktop portal over D-Bus, which can hang indefinitely in some desktop
+/// environments (missing/misconfigured portal daemon) and never wake the background
+/// thread — leaving `pending_dialog` stuck forever and every dialog button disabled.
+/// Linux and Windows never had the reentrancy problem in the first place, so they
+/// just use the plain blocking dialog directly; the result is already in the channel
+/// by the time the caller gets it back, so `poll_pending_dialog` resolves it on the
+/// very next frame with no behavior change from the caller's point of view.
+#[cfg(target_os = "macos")]
 fn spawn_pick_files() -> mpsc::Receiver<Option<Vec<PathBuf>>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -367,6 +379,7 @@ fn spawn_pick_files() -> mpsc::Receiver<Option<Vec<PathBuf>>> {
     rx
 }
 
+#[cfg(target_os = "macos")]
 fn spawn_save_file(dir: PathBuf, file_name: String) -> mpsc::Receiver<Option<PathBuf>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -381,12 +394,42 @@ fn spawn_save_file(dir: PathBuf, file_name: String) -> mpsc::Receiver<Option<Pat
     rx
 }
 
+#[cfg(target_os = "macos")]
 fn spawn_pick_folder(title: &'static str) -> mpsc::Receiver<Option<PathBuf>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let result = pollster::block_on(rfd::AsyncFileDialog::new().set_title(title).pick_folder());
         let _ = tx.send(result.map(|h| h.path().to_path_buf()));
     });
+    rx
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spawn_pick_files() -> mpsc::Receiver<Option<Vec<PathBuf>>> {
+    let (tx, rx) = mpsc::channel();
+    let result = rfd::FileDialog::new()
+        .add_filter("Images", IMAGE_EXTENSIONS)
+        .pick_files();
+    let _ = tx.send(result);
+    rx
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spawn_save_file(dir: PathBuf, file_name: String) -> mpsc::Receiver<Option<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    let result = rfd::FileDialog::new()
+        .set_directory(&dir)
+        .set_file_name(&file_name)
+        .save_file();
+    let _ = tx.send(result);
+    rx
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spawn_pick_folder(title: &'static str) -> mpsc::Receiver<Option<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    let result = rfd::FileDialog::new().set_title(title).pick_folder();
+    let _ = tx.send(result);
     rx
 }
 
