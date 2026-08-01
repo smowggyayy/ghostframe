@@ -1165,7 +1165,11 @@ impl eframe::App for AppState {
                                 self.update_download =
                                     Some(update_check::spawn_download(download_url, asset_name));
                             }
-                            if ui.small_button("✕").clicked() {
+                            if ui
+                                .small_button("X")
+                                .on_hover_text("Dismiss")
+                                .clicked()
+                            {
                                 self.update_dismissed = true;
                             }
                         });
