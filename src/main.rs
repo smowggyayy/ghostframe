@@ -280,14 +280,42 @@ fn humanize_tag_name(tag: &str) -> String {
     out
 }
 
+/// Reads metadata fields for whichever kind of file `path` is — photo (EXIF) or
+/// video (via nom-exif). Used wherever we need "just give me the fields" without
+/// caring about the video-only extras like width/height.
+fn read_metadata_fields(path: &Path) -> Vec<ExifField> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if is_video_like(&ext) {
+        read_video_metadata(path).fields
+    } else {
+        read_exif_fields(path)
+    }
+}
+
 /// Diffs the fields present before cleaning against what's left in the cleaned
-/// output file, returning human-readable names of everything that got removed.
+/// output file, returning human-readable names of everything privacy-sensitive
+/// that got removed or changed.
+///
+/// Compares by (tag, value), not just tag presence: some fields can't be made
+/// to fully disappear (MP4's `mvhd`/`tkhd` boxes always carry *some* creation
+/// timestamp, since it's a mandatory structural field, not optional metadata —
+/// ffmpeg zeroes it to the format's null/epoch value rather than removing it),
+/// so a value that changed counts as removed too. Restricted to fields we
+/// actually classify as privacy-sensitive, so incidental byte-level drift in
+/// harmless fields (e.g. ffmpeg's remux rounding duration by a millisecond)
+/// never shows up as something we claimed to strip for privacy.
 fn compute_removed_summary(before: &[ExifField], dest: &Path) -> Vec<String> {
-    let after = read_exif_fields(dest);
-    let after_tags: std::collections::HashSet<&str> = after.iter().map(|f| f.tag.as_str()).collect();
+    let after = read_metadata_fields(dest);
+    let after_values: std::collections::HashMap<&str, &str> =
+        after.iter().map(|f| (f.tag.as_str(), f.value.as_str())).collect();
     before
         .iter()
-        .filter(|f| !after_tags.contains(f.tag.as_str()))
+        .filter(|f| f.privacy != PrivacyLevel::None)
+        .filter(|f| after_values.get(f.tag.as_str()) != Some(&f.value.as_str()))
         .map(|f| humanize_tag_name(&f.tag))
         .collect()
 }
@@ -443,6 +471,19 @@ enum RemovalMode {
 }
 
 fn strip_file_metadata(source: &Path, dest: &Path, mode: RemovalMode) -> Result<(), String> {
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if is_video_like(&ext) {
+        return match mode {
+            RemovalMode::All => strip_video_metadata_all(source, dest),
+            RemovalMode::PrivacyOnly => strip_video_metadata_privacy_only(source, dest),
+        };
+    }
+
     match mode {
         RemovalMode::All => strip_all_metadata(source, dest),
         RemovalMode::PrivacyOnly => strip_privacy_sensitive_metadata(source, dest),
@@ -450,16 +491,111 @@ fn strip_file_metadata(source: &Path, dest: &Path, mode: RemovalMode) -> Result<
 }
 
 fn unsupported_removal_message(ext: &str) -> String {
-    if is_video_like(ext) {
-        format!(
-            "Metadata removal isn't supported for .{ext} videos yet — Ghostframe can only view video \
-             metadata for now, not strip it."
-        )
-    } else {
-        format!(
-            "Metadata removal isn't supported for .{ext} files (JPEG, PNG, WebP, TIFF and HEIC/HEIF/AVIF are supported)."
-        )
+    format!(
+        "Metadata removal isn't supported for .{ext} files (JPEG, PNG, WebP, TIFF and HEIC/HEIF/AVIF are supported)."
+    )
+}
+
+/// Ghostframe doesn't bundle ffmpeg — unlike `sips` (used for HEIC previews),
+/// it isn't preinstalled on any OS, so this is opt-in: video removal only works
+/// if the user has separately installed it themselves. See the README for
+/// install instructions.
+fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn ffmpeg_missing_message() -> String {
+    "Removing video metadata needs ffmpeg, which isn't installed. Ghostframe doesn't bundle it — \
+     see the README for a one-line install command, then try again."
+        .to_string()
+}
+
+fn run_ffmpeg(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let output = std::process::Command::new("ffmpeg")
+        .args(args)
+        .output()
+        .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "ffmpeg failed to strip metadata: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
+    Ok(())
+}
+
+/// Strips every metadata field from a video losslessly (no re-encoding, `-c
+/// copy`) by remuxing without carrying metadata or chapters forward.
+fn strip_video_metadata_all(source: &Path, dest: &Path) -> Result<(), String> {
+    if !ffmpeg_available() {
+        return Err(ffmpeg_missing_message());
+    }
+
+    let args: Vec<std::ffi::OsString> = vec![
+        "-y".into(),
+        "-i".into(),
+        source.into(),
+        "-map_metadata".into(),
+        "-1".into(),
+        "-map_chapters".into(),
+        "-1".into(),
+        "-c".into(),
+        "copy".into(),
+        dest.into(),
+    ];
+    run_ffmpeg(&args)
+}
+
+/// Metadata keys known to carry GPS location, device identity, or timestamps in
+/// MP4/MOV files — covers Apple's `com.apple.quicktime.*` convention (verified
+/// against a real AVFoundation-encoded file) plus the generic key names Android
+/// and other software commonly use. Not necessarily exhaustive across every
+/// device/software's export convention, unlike the "All metadata" mode which
+/// strips everything regardless of naming.
+const VIDEO_PRIVACY_SENSITIVE_KEYS: &[&str] = &[
+    "com.apple.quicktime.location.ISO6709",
+    "com.apple.quicktime.make",
+    "com.apple.quicktime.model",
+    "com.apple.quicktime.software",
+    "com.apple.quicktime.creationdate",
+    "com.apple.quicktime.author",
+    "location",
+    "location-eng",
+    "make",
+    "model",
+    "creation_time",
+    "author",
+    "artist",
+];
+
+/// Keeps harmless fields (codec info, dimensions, etc.) but clears the specific
+/// metadata keys known to be privacy-sensitive, via ffmpeg's `-metadata` clear
+/// syntax (`key=` with no value removes it) rather than dropping everything.
+fn strip_video_metadata_privacy_only(source: &Path, dest: &Path) -> Result<(), String> {
+    if !ffmpeg_available() {
+        return Err(ffmpeg_missing_message());
+    }
+
+    let mut args: Vec<std::ffi::OsString> = vec!["-y".into(), "-i".into(), source.into()];
+    for key in VIDEO_PRIVACY_SENSITIVE_KEYS {
+        args.push("-metadata:g".into());
+        args.push(format!("{key}=").into());
+    }
+    // creation_time is commonly duplicated at the stream level, not just globally.
+    args.push("-metadata:s:v:0".into());
+    args.push("creation_time=".into());
+    args.push("-c".into());
+    args.push("copy".into());
+    args.push(dest.into());
+
+    run_ffmpeg(&args)
 }
 
 fn strip_all_metadata(source: &Path, dest: &Path) -> Result<(), String> {
@@ -912,6 +1048,9 @@ struct AppState {
     update_dismissed: bool,
     update_download: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     update_download_status: Option<String>,
+    /// Checked once at startup rather than on every frame — it's a subprocess
+    /// spawn, and ffmpeg being installed or not doesn't change while we're running.
+    ffmpeg_available: bool,
 }
 
 impl Default for AppState {
@@ -936,6 +1075,7 @@ impl Default for AppState {
             update_dismissed: false,
             update_download: None,
             update_download_status: None,
+            ffmpeg_available: ffmpeg_available(),
         }
     }
 }
@@ -964,15 +1104,16 @@ impl AppState {
 
     fn strip_all_to_dir(&mut self, out_dir: PathBuf) {
         let mode = self.removal_mode;
+        let ffmpeg_ready = self.ffmpeg_available;
         let mut ok = 0;
         let mut failed = 0;
         let mut gps_removed = 0;
         let mut videos_skipped = 0;
         for entry in &mut self.images {
-            if entry.is_video {
-                // Videos are view-only (see `is_video_like`) — skip them without
-                // even attempting a strip, so they don't inflate the "failed" count
-                // as if something went wrong.
+            if entry.is_video && !ffmpeg_ready {
+                // Skip proactively rather than attempting and failing per-file —
+                // "ffmpeg isn't installed" is a one-time system fact, not a
+                // per-video error, so don't inflate the "failed" count with it.
                 videos_skipped += 1;
                 continue;
             }
@@ -1012,7 +1153,7 @@ impl AppState {
         }
 
         let skipped_note = if videos_skipped > 0 {
-            format!(" ({videos_skipped} video(s) skipped — view-only for now)")
+            format!(" ({videos_skipped} video(s) skipped — install ffmpeg to remove video metadata)")
         } else {
             String::new()
         };
@@ -1194,16 +1335,18 @@ impl eframe::App for AppState {
                         .selected
                         .and_then(|idx| self.images.get(idx))
                         .is_some_and(|entry| entry.is_video);
-                    let can_remove_selected = self.selected.is_some() && !selected_is_video;
+                    let selected_needs_ffmpeg = selected_is_video && !self.ffmpeg_available;
+                    let has_selection = self.selected.is_some();
                     let remove_selected_response = colored_button(
                         ui,
                         "🗑  Remove Metadata (Selected)…",
                         theme::WARNING,
-                        can_remove_selected && !dialog_busy,
+                        has_selection && !dialog_busy,
                     );
-                    let remove_selected_response = if selected_is_video {
-                        remove_selected_response
-                            .on_hover_text("Video metadata removal isn't supported yet — view only.")
+                    let remove_selected_response = if selected_needs_ffmpeg {
+                        remove_selected_response.on_hover_text(
+                            "This video's metadata can't be removed without ffmpeg installed — see the README.",
+                        )
                     } else {
                         remove_selected_response
                     };
@@ -1226,12 +1369,11 @@ impl eframe::App for AppState {
                     }
 
                     let has_images = !self.images.is_empty();
-                    let has_removable_images = self.images.iter().any(|e| !e.is_video);
                     if colored_button(
                         ui,
                         &format!("🗑  Remove Metadata (All {})…", self.images.len()),
                         theme::DANGER,
-                        has_removable_images && !dialog_busy,
+                        has_images && !dialog_busy,
                     )
                     .clicked()
                     {
@@ -1381,6 +1523,7 @@ impl eframe::App for AppState {
                 }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut clicked_idx = None;
+                    let ffmpeg_available = self.ffmpeg_available;
                     for (idx, entry) in self.images.iter().enumerate() {
                         let selected = self.selected == Some(idx);
 
@@ -1401,12 +1544,17 @@ impl eframe::App for AppState {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 if entry.is_video {
+                                    let hover = if ffmpeg_available {
+                                        "Video — metadata removal via ffmpeg"
+                                    } else {
+                                        "Video — install ffmpeg to remove its metadata (view only otherwise)"
+                                    };
                                     ui.label(
                                         RichText::new("🎬")
                                             .color(theme::TEXT_MUTED)
                                             .small(),
                                     )
-                                    .on_hover_text("Video — view only, metadata removal not yet supported");
+                                    .on_hover_text(hover);
                                 }
                                 if entry.has_gps {
                                     ui.label(RichText::new("📍").color(theme::DANGER));
@@ -1995,15 +2143,94 @@ mod tests {
     }
 
     #[test]
-    fn strip_file_metadata_refuses_video_with_clear_message() {
+    fn strip_video_metadata_without_ffmpeg_gives_a_clear_message() {
+        if ffmpeg_available() {
+            // Can't test the "ffmpeg missing" path on a machine that has it —
+            // covered instead by the *_with_ffmpeg tests below.
+            return;
+        }
         let src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test.mp4"));
-        let dest = Path::new("/tmp/test_video_strip_attempt.mp4");
+        let dest = Path::new("/tmp/test_video_strip_no_ffmpeg.mp4");
 
         let err = strip_file_metadata(src, dest, RemovalMode::All)
-            .expect_err("video removal should be refused, not silently no-op");
+            .expect_err("should fail cleanly when ffmpeg isn't installed");
         assert!(
-            err.contains("view") || err.contains("video"),
-            "error should explain videos are view-only, got: {err}"
+            err.to_lowercase().contains("ffmpeg"),
+            "error should mention ffmpeg, got: {err}"
         );
+    }
+
+    /// These exercise the real ffmpeg subprocess end-to-end, so they only run
+    /// on machines that have it installed (same opt-in spirit as the feature
+    /// itself) — CI doesn't, so this is a no-op skip there, not a hard failure.
+    #[test]
+    fn strip_video_metadata_all_with_ffmpeg_removes_gps_make_model() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test.mp4"));
+        let dest = Path::new("/tmp/test_video_strip_all.mp4");
+
+        let before = read_video_metadata(src).fields;
+        strip_file_metadata(src, dest, RemovalMode::All).expect("ffmpeg strip should succeed");
+
+        let after = read_video_metadata(dest);
+        assert!(
+            !after.fields.iter().any(|f| f.is_gps),
+            "GPS must be gone, found: {:?}",
+            after.fields.iter().map(|f| &f.tag).collect::<Vec<_>>()
+        );
+        assert!(
+            !after.fields.iter().any(|f| f.tag == "Make" || f.tag == "Model"),
+            "Make/Model must be gone, found: {:?}",
+            after.fields.iter().map(|f| &f.tag).collect::<Vec<_>>()
+        );
+
+        // mvhd/tkhd always carry *some* creation timestamp (mandatory structural
+        // field, not optional metadata) — ffmpeg zeroes it rather than removing
+        // it, so it's still "present" as a tag but with a changed (null) value.
+        // compute_removed_summary understands this; assert through it instead of
+        // checking raw tag presence.
+        let removed = compute_removed_summary(&before, dest);
+        assert!(removed.contains(&"GPS Location".to_string()), "removed list: {removed:?}");
+        assert!(removed.contains(&"Make".to_string()), "removed list: {removed:?}");
+        assert!(removed.contains(&"Model".to_string()), "removed list: {removed:?}");
+        assert!(removed.contains(&"Create Date".to_string()), "removed list: {removed:?}");
+
+        // Stream properties aren't "metadata" and must survive a lossless remux.
+        assert!(after.width.is_some(), "width should survive stripping (it's a stream property, not metadata)");
+        assert!(
+            !removed.iter().any(|r| r == "Width" || r == "Height" || r == "Duration (ms)"),
+            "harmless stream properties should never be reported as removed, got: {removed:?}"
+        );
+
+        let dest_size = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        assert!(dest_size > 0, "stripped video file should not be empty");
+    }
+
+    #[test]
+    fn strip_video_metadata_privacy_only_with_ffmpeg_keeps_dimensions_removes_gps() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test.mp4"));
+        let dest = Path::new("/tmp/test_video_strip_privacy_only.mp4");
+
+        strip_file_metadata(src, dest, RemovalMode::PrivacyOnly)
+            .expect("ffmpeg privacy-only strip should succeed");
+
+        let after = read_video_metadata(dest);
+        assert!(
+            !after.fields.iter().any(|f| f.is_gps),
+            "GPS must be gone after privacy-only strip, found: {:?}",
+            after.fields.iter().map(|f| &f.tag).collect::<Vec<_>>()
+        );
+        let make = after.fields.iter().find(|f| f.tag == "Make");
+        assert!(
+            make.is_none(),
+            "Make should be cleared in privacy-only mode, found value: {:?}",
+            make.map(|f| &f.value)
+        );
+        assert!(after.width.is_some(), "dimensions should survive privacy-only stripping");
     }
 }

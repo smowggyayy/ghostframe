@@ -19,7 +19,7 @@ Every photo you take carries invisible baggage: camera model, timestamps, and of
 ## Features
 
 - Works with JPEG, PNG, WebP, HEIC/HEIF (iPhone photos), and TIFF
-- Also reads metadata from videos (MP4, MOV, M4V, 3GP) — view only for now, removal is coming later
+- Also reads and can strip metadata from videos (MP4, MOV, M4V, 3GP) — see [Video support](#video-support) below, it needs one extra thing installed
 - Flags GPS location and other privacy-sensitive fields so they're easy to spot
 - Choose to wipe everything, or just the privacy-sensitive stuff — keeping harmless things like color profile intact
 - Drop in a whole folder of photos (or videos), not just one at a time
@@ -37,3 +37,26 @@ Every photo you take carries invisible baggage: camera model, timestamps, and of
 5. Choose where to save the cleaned copy — your original photo is never touched. Ghostframe shows you exactly what was removed.
 
 That's it. The cleaned photo looks identical, just without the hidden info riding along inside it.
+
+## Video support
+
+Ghostframe reads video metadata (GPS, device make/model, timestamps) on its own for **MP4, MOV, M4V, and 3GP** files — no extra setup needed for that part.
+
+**Removing** video metadata needs [ffmpeg](https://ffmpeg.org) installed separately. Ghostframe doesn't bundle it — it's a large piece of software, and most people will never need it, so it's opt-in: install it only if you actually want to strip video metadata, not just view it.
+
+Install it with:
+
+```bash
+# macOS (Homebrew)
+brew install ffmpeg
+
+# Windows (winget)
+winget install ffmpeg
+
+# Linux (Debian/Ubuntu)
+sudo apt install ffmpeg
+```
+
+Once it's installed, Ghostframe picks it up automatically — no restart or configuration needed, just relaunch the app. Without it, videos are still fully viewable, just view-only; the sidebar shows a 🎬 badge on video entries either way, and hovering over it tells you whether removal is available.
+
+Removal is a lossless remux (no re-encoding, so quality and file size are unaffected) using `ffmpeg -map_metadata -1`. **Privacy-sensitive only** mode clears just the known GPS/make/model/timestamp keys rather than everything — this covers the metadata convention real iPhone-recorded videos use, plus common generic/Android key names, but unlike the photo pipeline it isn't guaranteed exhaustive across every device or editing software's export format. If in doubt, use **All metadata** mode for videos.
