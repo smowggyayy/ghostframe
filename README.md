@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">Ghostframe</h1>
-<p align="center">See what's hiding in your photos — and wipe it before you share.</p>
+<p align="center">See what's hiding in your media — and wipe it before you share.</p>
 
 ## Download
 | 🍎 macOS | 🪟 Windows | 🐧 Linux |
