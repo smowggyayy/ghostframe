@@ -26,9 +26,9 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>dev.ghostframe.app</string>
     <key>CFBundleVersion</key>
-    <string>0.1.5</string>
+    <string>0.1.6</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.5</string>
+    <string>0.1.6</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>

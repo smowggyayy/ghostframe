@@ -114,6 +114,7 @@ struct ImageEntry {
     cleaned_to: Option<PathBuf>,
     removed_fields: Vec<String>,
     load_error: Option<String>,
+    is_video: bool,
 }
 
 impl ImageEntry {
@@ -177,6 +178,85 @@ fn read_exif_fields(path: &Path) -> Vec<ExifField> {
     fields
 }
 
+fn video_tag_label(tag: nom_exif::TrackInfoTag) -> &'static str {
+    use nom_exif::TrackInfoTag;
+    match tag {
+        TrackInfoTag::Make => "Make",
+        TrackInfoTag::Model => "Model",
+        TrackInfoTag::Software => "Software",
+        TrackInfoTag::CreateDate => "Create Date",
+        TrackInfoTag::DurationMs => "Duration (ms)",
+        TrackInfoTag::Width => "Width",
+        TrackInfoTag::Height => "Height",
+        TrackInfoTag::GpsIso6709 => "GPS Location",
+        TrackInfoTag::Author => "Author",
+        _ => "Other",
+    }
+}
+
+fn video_privacy_level(tag: nom_exif::TrackInfoTag) -> PrivacyLevel {
+    use nom_exif::TrackInfoTag;
+    match tag {
+        TrackInfoTag::GpsIso6709 => PrivacyLevel::High,
+        TrackInfoTag::Make
+        | TrackInfoTag::Model
+        | TrackInfoTag::Software
+        | TrackInfoTag::CreateDate
+        | TrackInfoTag::Author => PrivacyLevel::Medium,
+        _ => PrivacyLevel::None,
+    }
+}
+
+struct VideoMetadata {
+    fields: Vec<ExifField>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+/// Reads metadata from a video file (MP4/MOV/M4V/3GP) via `nom-exif`, mapping it
+/// into the same `ExifField` shape the rest of the app already knows how to
+/// display and privacy-flag. Read-only for now — see `is_video_like`'s doc
+/// comment for why removal isn't implemented yet.
+fn read_video_metadata(path: &Path) -> VideoMetadata {
+    use nom_exif::{EntryValue, MediaParser, MediaSource, TrackInfoTag};
+
+    let mut result = VideoMetadata {
+        fields: Vec::new(),
+        width: None,
+        height: None,
+    };
+
+    let Ok(source) = MediaSource::open(path) else {
+        return result;
+    };
+    let mut parser = MediaParser::new();
+    let Ok(track_info) = parser.parse_track(source) else {
+        return result;
+    };
+
+    if let Some(EntryValue::U32(w)) = track_info.get(TrackInfoTag::Width) {
+        result.width = Some(*w);
+    }
+    if let Some(EntryValue::U32(h)) = track_info.get(TrackInfoTag::Height) {
+        result.height = Some(*h);
+    }
+
+    for (tag, value) in track_info.iter() {
+        let privacy = video_privacy_level(tag);
+        result.fields.push(ExifField {
+            tag: video_tag_label(tag).to_string(),
+            value: value.to_string(),
+            privacy,
+            is_gps: matches!(tag, TrackInfoTag::GpsIso6709),
+        });
+    }
+    result
+        .fields
+        .sort_by(|a, b| b.privacy.cmp(&a.privacy).then(a.tag.cmp(&b.tag)));
+
+    result
+}
+
 /// Turns a tag identifier like "GPSLatitude (primary)" into "GPS Latitude" for
 /// display in the removed-fields summary: drops the scope suffix and splits
 /// CamelCase/acronym boundaries into separate words.
@@ -213,6 +293,13 @@ fn compute_removed_summary(before: &[ExifField], dest: &Path) -> Vec<String> {
 }
 
 fn load_entry(ctx: &egui::Context, path: PathBuf) -> ImageEntry {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_video = is_video_like(&ext);
+
     let mut entry = ImageEntry {
         path: path.clone(),
         texture: None,
@@ -226,37 +313,50 @@ fn load_entry(ctx: &egui::Context, path: PathBuf) -> ImageEntry {
         cleaned_to: None,
         removed_fields: Vec::new(),
         load_error: None,
+        is_video,
     };
 
-    match decode_for_preview(&path) {
-        Ok(img) => {
-            let rgba = img.to_rgba8();
-            let (w, h) = (rgba.width(), rgba.height());
+    if is_video {
+        // No pixel preview for video — the `image` crate can't decode video
+        // frames, and pulling in ffmpeg (or similar) just for a thumbnail would
+        // mean requiring a separate install, unlike everything else this app does.
+        let meta = read_video_metadata(&path);
+        entry.fields = meta.fields;
+        if let (Some(w), Some(h)) = (meta.width, meta.height) {
             entry.image_size = (w, h);
+        }
+    } else {
+        match decode_for_preview(&path) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let (w, h) = (rgba.width(), rgba.height());
+                entry.image_size = (w, h);
 
-            let max_dim = 512u32;
-            let preview = if w > max_dim || h > max_dim {
-                image::imageops::thumbnail(&rgba, max_dim, max_dim)
-            } else {
-                rgba
-            };
-            let (pw, ph) = (preview.width(), preview.height());
-            let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                [pw as usize, ph as usize],
-                preview.as_raw(),
-            );
-            entry.texture = Some(ctx.load_texture(
-                path.display().to_string(),
-                color_image,
-                egui::TextureOptions::LINEAR,
-            ));
+                let max_dim = 512u32;
+                let preview = if w > max_dim || h > max_dim {
+                    image::imageops::thumbnail(&rgba, max_dim, max_dim)
+                } else {
+                    rgba
+                };
+                let (pw, ph) = (preview.width(), preview.height());
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                    [pw as usize, ph as usize],
+                    preview.as_raw(),
+                );
+                entry.texture = Some(ctx.load_texture(
+                    path.display().to_string(),
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            Err(e) => {
+                entry.load_error = Some(e);
+            }
         }
-        Err(e) => {
-            entry.load_error = Some(e);
-        }
+
+        entry.fields = read_exif_fields(&path);
     }
 
-    entry.fields = read_exif_fields(&path);
     for f in &entry.fields {
         match f.privacy {
             PrivacyLevel::High => entry.high_risk_count += 1,
@@ -274,6 +374,16 @@ fn load_entry(ctx: &egui::Context, path: PathBuf) -> ImageEntry {
 
 fn is_heic_like(ext: &str) -> bool {
     matches!(ext, "heic" | "heif" | "hif" | "avif")
+}
+
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "3gp"];
+
+/// Videos are view-only: `nom-exif` (pure Rust) reads their metadata fine, but
+/// no pure-Rust crate can *write* MP4/MOV boxes back out, and the only robust
+/// option (shelling out to ffmpeg) isn't preinstalled on any OS — unlike `sips`
+/// for HEIC previews, it would mean requiring a separate install just for video.
+fn is_video_like(ext: &str) -> bool {
+    VIDEO_EXTENSIONS.contains(&ext)
 }
 
 /// The `image` crate can't decode HEIC/HEIF/AVIF, so for those we shell out
@@ -339,6 +449,19 @@ fn strip_file_metadata(source: &Path, dest: &Path, mode: RemovalMode) -> Result<
     }
 }
 
+fn unsupported_removal_message(ext: &str) -> String {
+    if is_video_like(ext) {
+        format!(
+            "Metadata removal isn't supported for .{ext} videos yet — Ghostframe can only view video \
+             metadata for now, not strip it."
+        )
+    } else {
+        format!(
+            "Metadata removal isn't supported for .{ext} files (JPEG, PNG, WebP, TIFF and HEIC/HEIF/AVIF are supported)."
+        )
+    }
+}
+
 fn strip_all_metadata(source: &Path, dest: &Path) -> Result<(), String> {
     let ext = source
         .extension()
@@ -384,9 +507,7 @@ fn strip_all_metadata(source: &Path, dest: &Path) -> Result<(), String> {
             webp.encoder().write_to(out).map_err(|e| e.to_string())?;
             Ok(())
         }
-        other => Err(format!(
-            "Metadata removal isn't supported for .{other} files (JPEG, PNG, WebP, TIFF and HEIC/HEIF/AVIF are supported)."
-        )),
+        other => Err(unsupported_removal_message(other)),
     }
 }
 
@@ -423,9 +544,7 @@ fn strip_privacy_sensitive_metadata(source: &Path, dest: &Path) -> Result<(), St
     let supported =
         matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "tiff" | "tif") || is_heic_like(&ext);
     if !supported {
-        return Err(format!(
-            "Metadata removal isn't supported for .{ext} files (JPEG, PNG, WebP, TIFF and HEIC/HEIF/AVIF are supported)."
-        ));
+        return Err(unsupported_removal_message(&ext));
     }
 
     fs::copy(source, dest).map_err(|e| e.to_string())?;
@@ -465,17 +584,28 @@ const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "tif", "heic", "heif", "avif",
 ];
 
+/// All extensions the "Add Images…" dialog and folder drag & drop will pick up,
+/// images and view-only videos alike.
+fn all_supported_extensions() -> Vec<&'static str> {
+    IMAGE_EXTENSIONS
+        .iter()
+        .chain(VIDEO_EXTENSIONS.iter())
+        .copied()
+        .collect()
+}
+
 /// Caps how many files a single dropped folder can contribute, so accidentally
 /// dragging in something huge (an entire Pictures library) doesn't hang the UI —
 /// `load_entry` decodes and generates a preview texture for each one synchronously.
 const MAX_FILES_PER_FOLDER: usize = 500;
 
-/// Expands any dropped/selected directories into the image files inside them
-/// (recursively), leaving plain file paths untouched. Individual files picked via
-/// the file dialog are never directories, so this is a no-op for that path.
+/// Expands any dropped/selected directories into the image/video files inside
+/// them (recursively), leaving plain file paths untouched. Individual files
+/// picked via the file dialog are never directories, so this is a no-op there.
 fn expand_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
     let mut result = Vec::new();
     let mut truncated = false;
+    let supported = all_supported_extensions();
 
     for path in paths {
         if path.is_dir() {
@@ -487,7 +617,7 @@ fn expand_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
                     e.path()
                         .extension()
                         .and_then(|ext| ext.to_str())
-                        .map(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+                        .map(|ext| supported.contains(&ext.to_ascii_lowercase().as_str()))
                         .unwrap_or(false)
                 })
                 .map(|e| e.path().to_path_buf())
@@ -531,7 +661,7 @@ fn spawn_pick_files() -> mpsc::Receiver<Option<Vec<PathBuf>>> {
     thread::spawn(move || {
         let result = pollster::block_on(
             rfd::AsyncFileDialog::new()
-                .add_filter("Images", IMAGE_EXTENSIONS)
+                .add_filter("Images & Videos", &all_supported_extensions())
                 .pick_files(),
         );
         let paths = result.map(|handles| handles.into_iter().map(|h| h.path().to_path_buf()).collect());
@@ -569,7 +699,7 @@ fn spawn_pick_folder(title: &'static str) -> mpsc::Receiver<Option<PathBuf>> {
 fn spawn_pick_files() -> mpsc::Receiver<Option<Vec<PathBuf>>> {
     let (tx, rx) = mpsc::channel();
     let result = rfd::FileDialog::new()
-        .add_filter("Images", IMAGE_EXTENSIONS)
+        .add_filter("Images & Videos", &all_supported_extensions())
         .pick_files();
     let _ = tx.send(result);
     rx
@@ -796,7 +926,8 @@ impl Default for AppState {
         Self {
             images: Vec::new(),
             selected: None,
-            status: "Open or drop one or more images to inspect their metadata.".to_string(),
+            status: "Open or drop one or more photos or videos to inspect their metadata."
+                .to_string(),
             pending_dialog: None,
             removal_mode: RemovalMode::All,
             check_for_updates: config.check_for_updates,
@@ -836,7 +967,16 @@ impl AppState {
         let mut ok = 0;
         let mut failed = 0;
         let mut gps_removed = 0;
+        let mut videos_skipped = 0;
         for entry in &mut self.images {
+            if entry.is_video {
+                // Videos are view-only (see `is_video_like`) — skip them without
+                // even attempting a strip, so they don't inflate the "failed" count
+                // as if something went wrong.
+                videos_skipped += 1;
+                continue;
+            }
+
             let mut dest = out_dir.join(entry.file_name());
             // Avoid clobbering an existing file in the destination folder.
             let mut n = 2;
@@ -871,14 +1011,20 @@ impl AppState {
             }
         }
 
+        let skipped_note = if videos_skipped > 0 {
+            format!(" ({videos_skipped} video(s) skipped — view-only for now)")
+        } else {
+            String::new()
+        };
+
         self.status = if failed == 0 {
             format!(
-                "Removed metadata from {ok} image(s) — including GPS location from {gps_removed} of them — saved to {}",
+                "Removed metadata from {ok} image(s) — including GPS location from {gps_removed} of them{skipped_note} — saved to {}",
                 out_dir.display()
             )
         } else {
             format!(
-                "Removed metadata from {ok} image(s) — including GPS location from {gps_removed} of them; \
+                "Removed metadata from {ok} image(s) — including GPS location from {gps_removed} of them{skipped_note}; \
                  {failed} failed (unsupported format?) — saved to {}",
                 out_dir.display()
             )
@@ -1044,15 +1190,24 @@ impl eframe::App for AppState {
                         self.status = "Waiting for file dialog…".to_string();
                     }
 
-                    let has_selection = self.selected.is_some();
-                    if colored_button(
+                    let selected_is_video = self
+                        .selected
+                        .and_then(|idx| self.images.get(idx))
+                        .is_some_and(|entry| entry.is_video);
+                    let can_remove_selected = self.selected.is_some() && !selected_is_video;
+                    let remove_selected_response = colored_button(
                         ui,
                         "🗑  Remove Metadata (Selected)…",
                         theme::WARNING,
-                        has_selection && !dialog_busy,
-                    )
-                    .clicked()
-                    {
+                        can_remove_selected && !dialog_busy,
+                    );
+                    let remove_selected_response = if selected_is_video {
+                        remove_selected_response
+                            .on_hover_text("Video metadata removal isn't supported yet — view only.")
+                    } else {
+                        remove_selected_response
+                    };
+                    if remove_selected_response.clicked() {
                         if let Some(idx) = self.selected {
                             let source = self.images[idx].path.clone();
                             let dir = source
@@ -1071,11 +1226,12 @@ impl eframe::App for AppState {
                     }
 
                     let has_images = !self.images.is_empty();
+                    let has_removable_images = self.images.iter().any(|e| !e.is_video);
                     if colored_button(
                         ui,
                         &format!("🗑  Remove Metadata (All {})…", self.images.len()),
                         theme::DANGER,
-                        has_images && !dialog_busy,
+                        has_removable_images && !dialog_busy,
                     )
                     .clicked()
                     {
@@ -1219,7 +1375,7 @@ impl eframe::App for AppState {
                 ui.add_space(8.0);
                 if self.images.is_empty() {
                     ui.label(
-                        RichText::new("Drag & drop photos here, or click Add Images.")
+                        RichText::new("Drag & drop photos or videos here, or click Add Images.")
                             .color(theme::TEXT_MUTED),
                     );
                 }
@@ -1244,6 +1400,14 @@ impl eframe::App for AppState {
                         let row = frame.show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
+                                if entry.is_video {
+                                    ui.label(
+                                        RichText::new("🎬")
+                                            .color(theme::TEXT_MUTED)
+                                            .small(),
+                                    )
+                                    .on_hover_text("Video — view only, metadata removal not yet supported");
+                                }
                                 if entry.has_gps {
                                     ui.label(RichText::new("📍").color(theme::DANGER));
                                 }
@@ -1326,6 +1490,25 @@ impl eframe::App for AppState {
                                         let size = texture.size_vec2();
                                         let scale = (avail / size.x).min(1.0);
                                         ui.add(egui::Image::new(texture).fit_to_exact_size(size * scale).rounding(Rounding::same(6.0)));
+                                    } else if entry.is_video {
+                                        egui::Frame::default()
+                                            .fill(theme::PANEL_ALT)
+                                            .rounding(Rounding::same(6.0))
+                                            .inner_margin(Margin::same(12.0))
+                                            .show(ui, |ui| {
+                                                ui.set_width(272.0 - 24.0);
+                                                ui.vertical_centered(|ui| {
+                                                    ui.add_space(24.0);
+                                                    ui.label(RichText::new("🎬").size(32.0));
+                                                    ui.add_space(6.0);
+                                                    ui.label(
+                                                        RichText::new("No preview for video files")
+                                                            .color(theme::TEXT_MUTED)
+                                                            .small(),
+                                                    );
+                                                    ui.add_space(24.0);
+                                                });
+                                            });
                                     } else if let Some(err) = &entry.load_error {
                                         ui.colored_label(theme::DANGER, err);
                                     }
@@ -1382,10 +1565,11 @@ impl eframe::App for AppState {
                                     .rounding(Rounding::same(8.0))
                                     .inner_margin(Margin::symmetric(12.0, 8.0))
                                     .show(ui, |ui| {
+                                        let noun = if entry.is_video { "video" } else { "photo" };
                                         ui.label(
-                                            RichText::new(
-                                                "⚠ This photo contains GPS location data — it reveals where the photo was taken.",
-                                            )
+                                            RichText::new(format!(
+                                                "⚠ This {noun} contains GPS location data — it reveals where the {noun} was taken."
+                                            ))
                                             .color(theme::TEXT)
                                             .strong(),
                                         );
@@ -1757,5 +1941,69 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         let parsed: update_check::Config = serde_json::from_str(&json).unwrap();
         assert!(parsed.check_for_updates);
+    }
+
+    #[test]
+    fn is_video_like_recognizes_common_phone_video_extensions() {
+        assert!(is_video_like("mp4"));
+        assert!(is_video_like("mov"));
+        assert!(is_video_like("m4v"));
+        assert!(is_video_like("3gp"));
+        assert!(!is_video_like("jpg"));
+        assert!(!is_video_like("heic"));
+    }
+
+    #[test]
+    fn read_video_metadata_finds_gps_make_model_and_dimensions() {
+        let src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test.mp4"));
+        let meta = read_video_metadata(src);
+
+        assert!(meta.width.is_some(), "video width should be read from the track header");
+        assert!(meta.height.is_some(), "video height should be read from the track header");
+
+        let has_gps = meta.fields.iter().any(|f| f.is_gps);
+        assert!(has_gps, "GPS field should be present, found: {:?}", meta.fields.iter().map(|f| &f.tag).collect::<Vec<_>>());
+
+        let make = meta.fields.iter().find(|f| f.tag == "Make");
+        assert_eq!(make.map(|f| f.value.as_str()), Some("iPhone TestCam"));
+
+        let model = meta.fields.iter().find(|f| f.tag == "Model");
+        assert_eq!(model.map(|f| f.value.as_str()), Some("iPhone 99 Pro"));
+    }
+
+    #[test]
+    fn video_privacy_level_flags_gps_and_identifying_fields() {
+        use nom_exif::TrackInfoTag;
+
+        assert_eq!(video_privacy_level(TrackInfoTag::GpsIso6709), PrivacyLevel::High);
+        assert_eq!(video_privacy_level(TrackInfoTag::Make), PrivacyLevel::Medium);
+        assert_eq!(video_privacy_level(TrackInfoTag::Model), PrivacyLevel::Medium);
+        assert_eq!(video_privacy_level(TrackInfoTag::Width), PrivacyLevel::None);
+        assert_eq!(video_privacy_level(TrackInfoTag::Height), PrivacyLevel::None);
+    }
+
+    #[test]
+    fn load_entry_marks_video_files_as_view_only_with_no_texture() {
+        let ctx = egui::Context::default();
+        let src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test.mp4"));
+        let entry = load_entry(&ctx, src.to_path_buf());
+
+        assert!(entry.is_video);
+        assert!(entry.texture.is_none(), "videos should never get a decoded preview texture");
+        assert!(entry.has_gps, "the fixture has GPS metadata, load_entry should detect it");
+        assert!(entry.has_metadata);
+    }
+
+    #[test]
+    fn strip_file_metadata_refuses_video_with_clear_message() {
+        let src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test.mp4"));
+        let dest = Path::new("/tmp/test_video_strip_attempt.mp4");
+
+        let err = strip_file_metadata(src, dest, RemovalMode::All)
+            .expect_err("video removal should be refused, not silently no-op");
+        assert!(
+            err.contains("view") || err.contains("video"),
+            "error should explain videos are view-only, got: {err}"
+        );
     }
 }

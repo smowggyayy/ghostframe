@@ -19,13 +19,14 @@ Every photo you take carries invisible baggage: camera model, timestamps, and of
 ## Features
 
 - Works with JPEG, PNG, WebP, HEIC/HEIF (iPhone photos), and TIFF
+- Also reads metadata from videos (MP4, MOV, M4V, 3GP) — view only for now, removal is coming later
 - Flags GPS location and other privacy-sensitive fields so they're easy to spot
 - Choose to wipe everything, or just the privacy-sensitive stuff — keeping harmless things like color profile intact
-- Drop in a whole folder of photos, not just one at a time
+- Drop in a whole folder of photos (or videos), not just one at a time
 - Shows exactly what got removed from each photo, so you know it actually worked
 - Clean up one photo, or a whole batch at once
 - Optional update check — off by default, and Ghostframe never talks to the network at all unless you turn it on
-- Everything happens locally on your machine — your photos are never uploaded anywhere
+- Everything happens locally on your machine — your photos and videos are never uploaded anywhere
 
 ## How to use
 
