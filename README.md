@@ -30,7 +30,7 @@ Every photo you take carries invisible baggage: camera model, timestamps, and of
 
 ## How to use
 
-1. **Open Ghostframe**, then drag a photo — or a whole folder of them — into the window, or click **Add Images…**
+1. **Open Ghostframe**, then drag a photo or video — or a whole folder of them — into the window, or click **Add Media…**
 2. **Look it over.** Anything risky, like GPS location, shows up highlighted so it's easy to spot.
 3. Pick a removal mode: **All metadata** wipes everything, **Privacy-sensitive only** keeps the harmless stuff and just strips what could identify you.
 4. Click **Remove Metadata** on a single photo, or **Remove Metadata (All)** to clean everything you've loaded at once.

@@ -720,8 +720,8 @@ const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "tif", "heic", "heif", "avif",
 ];
 
-/// All extensions the "Add Images…" dialog and folder drag & drop will pick up,
-/// images and view-only videos alike.
+/// All extensions the "Add Media…" dialog and folder drag & drop will pick up,
+/// photos and videos alike.
 fn all_supported_extensions() -> Vec<&'static str> {
     IMAGE_EXTENSIONS
         .iter()
@@ -1326,7 +1326,7 @@ impl eframe::App for AppState {
 
                     let dialog_busy = self.pending_dialog.is_some();
 
-                    if colored_button(ui, "📂  Add Images…", theme::ACCENT, !dialog_busy).clicked() {
+                    if colored_button(ui, "📂  Add Media…", theme::ACCENT, !dialog_busy).clicked() {
                         self.pending_dialog = Some(PendingDialog::AddImages(spawn_pick_files()));
                         self.status = "Waiting for file dialog…".to_string();
                     }
@@ -1517,7 +1517,7 @@ impl eframe::App for AppState {
                 ui.add_space(8.0);
                 if self.images.is_empty() {
                     ui.label(
-                        RichText::new("Drag & drop photos or videos here, or click Add Images.")
+                        RichText::new("Drag & drop photos or videos here, or click Add Media.")
                             .color(theme::TEXT_MUTED),
                     );
                 }
