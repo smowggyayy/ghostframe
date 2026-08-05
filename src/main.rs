@@ -500,24 +500,49 @@ fn unsupported_removal_message(ext: &str) -> String {
 /// it isn't preinstalled on any OS, so this is opt-in: video removal only works
 /// if the user has separately installed it themselves. See the README for
 /// install instructions.
+///
+/// A bare `Command::new("ffmpeg")` relies on the process's `PATH`, which is
+/// fine when launched from a terminal but not when launched via Finder/Dock/
+/// double-click: GUI apps on macOS don't go through a login shell, so they
+/// never source `.zshrc`/`.bash_profile` and get a minimal PATH that excludes
+/// Homebrew's `/opt/homebrew/bin` (Apple Silicon) or `/usr/local/bin` (Intel)
+/// — so `ffmpeg` can be verified working in Terminal and still be invisible to
+/// the running app. Falling back to the well-known install locations covers
+/// that gap without requiring the user to do anything differently.
+fn ffmpeg_candidates() -> &'static [&'static str] {
+    &[
+        "ffmpeg", // respects PATH — works as-is when launched from a terminal
+        "/opt/homebrew/bin/ffmpeg", // Homebrew on Apple Silicon
+        "/usr/local/bin/ffmpeg",    // Homebrew on Intel Macs, and common on Linux
+        "/usr/bin/ffmpeg",          // common Linux distro package location
+    ]
+}
+
+fn find_ffmpeg() -> Option<&'static str> {
+    ffmpeg_candidates().iter().copied().find(|candidate| {
+        std::process::Command::new(candidate)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    })
+}
+
 fn ffmpeg_available() -> bool {
-    std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    find_ffmpeg().is_some()
 }
 
 fn ffmpeg_missing_message() -> String {
-    "Removing video metadata needs ffmpeg, which isn't installed. Ghostframe doesn't bundle it — \
-     see the README for a one-line install command, then try again."
+    "Removing video metadata needs ffmpeg, which isn't installed (or isn't somewhere Ghostframe \
+     checks). Ghostframe doesn't bundle it — see the README for a one-line install command, then \
+     try again."
         .to_string()
 }
 
-fn run_ffmpeg(args: &[std::ffi::OsString]) -> Result<(), String> {
-    let output = std::process::Command::new("ffmpeg")
+fn run_ffmpeg(ffmpeg: &str, args: &[std::ffi::OsString]) -> Result<(), String> {
+    let output = std::process::Command::new(ffmpeg)
         .args(args)
         .output()
         .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
@@ -534,9 +559,9 @@ fn run_ffmpeg(args: &[std::ffi::OsString]) -> Result<(), String> {
 /// Strips every metadata field from a video losslessly (no re-encoding, `-c
 /// copy`) by remuxing without carrying metadata or chapters forward.
 fn strip_video_metadata_all(source: &Path, dest: &Path) -> Result<(), String> {
-    if !ffmpeg_available() {
+    let Some(ffmpeg) = find_ffmpeg() else {
         return Err(ffmpeg_missing_message());
-    }
+    };
 
     let args: Vec<std::ffi::OsString> = vec![
         "-y".into(),
@@ -550,7 +575,7 @@ fn strip_video_metadata_all(source: &Path, dest: &Path) -> Result<(), String> {
         "copy".into(),
         dest.into(),
     ];
-    run_ffmpeg(&args)
+    run_ffmpeg(ffmpeg, &args)
 }
 
 /// Metadata keys known to carry GPS location, device identity, or timestamps in
@@ -579,9 +604,9 @@ const VIDEO_PRIVACY_SENSITIVE_KEYS: &[&str] = &[
 /// metadata keys known to be privacy-sensitive, via ffmpeg's `-metadata` clear
 /// syntax (`key=` with no value removes it) rather than dropping everything.
 fn strip_video_metadata_privacy_only(source: &Path, dest: &Path) -> Result<(), String> {
-    if !ffmpeg_available() {
+    let Some(ffmpeg) = find_ffmpeg() else {
         return Err(ffmpeg_missing_message());
-    }
+    };
 
     let mut args: Vec<std::ffi::OsString> = vec!["-y".into(), "-i".into(), source.into()];
     for key in VIDEO_PRIVACY_SENSITIVE_KEYS {
@@ -595,7 +620,7 @@ fn strip_video_metadata_privacy_only(source: &Path, dest: &Path) -> Result<(), S
     args.push("copy".into());
     args.push(dest.into());
 
-    run_ffmpeg(&args)
+    run_ffmpeg(ffmpeg, &args)
 }
 
 fn strip_all_metadata(source: &Path, dest: &Path) -> Result<(), String> {
